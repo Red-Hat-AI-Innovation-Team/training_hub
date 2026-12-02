@@ -110,7 +110,7 @@ jobs:
                   path: dist
 
             - name: "Sigstore sign package"
-              uses: sigstore/gh-action-sigstore-python@2ddff2a69a5b7e1615e8cfd17b72594a052ff661 # v3.0.1
+              uses: sigstore/gh-action-sigstore-python@2ddff2a682616ecfffd703bb6980ec076a139e10 # v3.0.1
               with:
                   inputs: |
                       ./dist/*.tar.gz
