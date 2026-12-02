@@ -81,6 +81,11 @@ grpo = [
 grpo-verl = [
     "training_hub[grpo]",
     "verl>=0.7",
+    # verl's checkpoint engine imports transfer_queue at runtime but does not
+    # declare it as a dependency; without this the verl backend cannot start
+    # from the lock alone (ModuleNotFoundError: No module named
+    # 'transfer_queue' at trainer init).
+    "TransferQueue>=0.1.8",
 ]
 
 gepa = [
