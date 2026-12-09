@@ -53,9 +53,20 @@ FSDP_RUNTIME_OVERHEAD_BYTES: int = int(2.6 * 1024**3)
 # (vLLM reservation + resident actor state): 3.4-4.0 GiB over the 5 Qwen3-4B runs, mean 3.77.
 VERL_RUNTIME_OVERHEAD_BYTES: int = int(3.8 * 1024**3)
 
-# vLLM's weight-sync bucket that training_hub sets (update_weights_bucket_megabytes=3072).
-# Full GRPO streams every weight through it on each sync.
-VERL_SYNC_BUCKET_BYTES: int = 3072 * 1024**2
+# lora_grpo runs verl with use_fused_kernels=True, so the actor never materializes the full
+# sequence x vocab logits: FusedLinearForPPO computes the logits, log-probs and their gradient
+# in chunks of 512 tokens. Each chunk's backward holds the bf16 logits, their fp32 upcast, the
+# softmax probs, the one-hot targets and the fp32 logit gradient: ~18 bytes per token per vocab
+# entry. Measured as the training transient minus activations on gemma-3-1b (262k vocab,
+# 17 bytes) and granite-3.3-2b (49k vocab, 18 bytes), verl 0.9.1.
+VERL_FUSED_LOGITS_CHUNK_TOKENS: int = 512
+VERL_FUSED_LOGITS_BYTES: int = 18
+
+# Activation memory of the actor's forward/backward per token, per hidden unit, per layer:
+# the bf16 checkpointed hidden states (2 bytes) plus the block recomputed during backward.
+# Fitted on the per-token slope of the training transient (gemma-3-1b 2.6, granite-3.3-2b 2.76,
+# 1k-30k tokens, micro-batch 1).
+VERL_ACTIVATION_BYTES_PER_TOKEN_HIDDEN_LAYER: float = 2.7
 
 # Where the estimator caches each model's sizes: a user cache directory, not the package
 # directory, which is often read-only (e.g. site-packages in containers). Tests point this
@@ -1337,15 +1348,37 @@ class GRPOEstimator(BasicEstimator):
     Subclasses the BasicEstimator class.
 
     verl runs FSDP training and vLLM rollout on the same GPUs and takes turns, so the estimate
-    is the busiest of three phases (see _calc_subtotal):
-        rollout:     model params + optimizer states + vLLM's reservation
-        training:    model params + optimizer states + gradients + activations + outputs
-        weight sync: model params + optimizer states + vLLM's bf16 weights + gathered params
+    is the busiest of four phases (see _calc_subtotal):
+        rollout:        model params + optimizer states + vLLM's reservation
+        training:       model params + optimizer states + gradients + activations + outputs
+        optimizer step: model params + optimizer states + gradients + AdamW's fp32 temporaries
+        weight sync:    model params + optimizer states + vLLM's bf16 weights + a full fp32
+                        copy of the model (gathered on every sync, LoRA and full GRPO)
 
     Calibrated on 5 verl 0.9.1 runs of Qwen/Qwen3-4B on 1 x H100 80GB (lora_r 16-128,
     gpu_memory_utilization=0.45, max_tokens=512, max_prompt_length=16384, load_format=dummy,
     Dr. GRPO, longest prompt 14,721 tokens): the expected value is within 0.4 GiB of the
-    nvidia-smi peak. Other models, GPU counts and full GRPO (lora_r=0) are extrapolated.
+    nvidia-smi peak. The optimizer-step and weight-sync copies were measured per verl call
+    (torch.cuda.max_memory_allocated) on granite-3.3-2b LoRA and full GRPO, and checked on 13
+    LoRA and 7 full-GRPO models (1-8B, 1 GPU): the actor peaks at 8 bytes/param (LoRA) and
+    20 bytes/param (full GRPO). Multi-GPU runs are extrapolated.
+
+    The actor loads the model the way verl does: configs registered for
+    AutoModelForImageTextToText (e.g. Qwen3.5) are loaded with their vision tower, which
+    verl's all-linear LoRA also adapts, so the actor counts those weights. vLLM's weights are
+    the text model only, as with lora_grpo's language_model_only=True.
+
+    Not counted: during rollout, nvidia-smi can show vLLM well above gpu_memory_utilization
+    (up to ~28 GiB more on gemma-3-1b full GRPO). The sampler's per-step fp32 buffers
+    (requests x vocab) grow as requests join, and PyTorch caches each outgrown block. That cache
+    is reclaimable, not required: PyTorch frees it when an allocation fails, and the same run
+    capped to ~52 GiB peaked at 50.9 GiB (50.8 GiB predicted). So the estimate is the memory the
+    run needs, not the nvidia-smi peak on an otherwise empty GPU.
+    Not modeled: without flash-attn, attention falls back to sdpa, which
+    needs an explicit T x T mask for packed micro-batches (the old-logprob pass packs 2
+    sequences) and sliding-window layers (e.g. gemma-3). That transient grows with the square of
+    the tokens: 15 GiB for 2 x 30k tokens on gemma-3-1b, more than the training phase above
+    ~16k-token sequences. The estimate assumes flash-attn's variable-length kernels.
 
     vLLM reserves gpu_memory_utilization x the GPU's total memory, so pass the device's real
     total (nvidia-smi memory.total, e.g. 81559 MiB for an H100 80GB) as gpu_memory.
@@ -1356,8 +1389,8 @@ class GRPOEstimator(BasicEstimator):
                         longest prompt in the data plus max_tokens.
         lora_r (int | None): The LoRA rank. 0 or None means full GRPO (every weight trained).
         gpu_memory_utilization (float): vLLM's share of each GPU (lora_grpo's default: 0.45)
-        load_format (str): vLLM's rollout.load_format. With "dummy" (the default) the first
-                        weight sync gathers the full fp32 model on each GPU when num_gpus > 1.
+        load_format (str): vLLM's rollout.load_format. Kept for the API: the full fp32 copy
+                        at weight sync is made with "dummy" and "safetensors" alike.
         tensor_parallel_size (int): vLLM's tensor parallel size
     """
     @override
@@ -1400,11 +1433,44 @@ class GRPOEstimator(BasicEstimator):
         self.load_format = load_format
         self.tensor_parallel_size = tensor_parallel_size
 
-        # verl's default target_modules="all-linear" matches the estimator's LoRA count.
-        # LoRA trains only the adapters; full GRPO trains every weight.
-        self.lora_weight_size = self._cached_or_computed('lora_weight_size', self._calc_lora_weight_size) if lora_r else 0
+        # The actor's model: the text model, plus the vision tower for image-text configs.
+        # verl's default target_modules="all-linear" adapts every linear layer except the
+        # lm_head: the text decoder (the estimator's LoRA count) and any vision tower.
+        # LoRA trains only the adapters; full GRPO trains every actor weight.
+        self.actor_params, non_text_lora_weight_size = self._calc_actor_sizes()
+        self.lora_weight_size = (self._cached_or_computed('lora_weight_size', self._calc_lora_weight_size)
+                                 + non_text_lora_weight_size) if lora_r else 0
         self.lora_params = self.lora_weight_size * lora_r
-        self.num_trainable_params = self.lora_params if lora_r else self.num_params
+        self.num_trainable_params = self.lora_params if lora_r else self.actor_params
+
+
+    def _calc_actor_sizes(self) -> tuple[int, int]:
+        """
+        The parameter count of the model verl's actor loads, and the LoRA weight size of its
+        non-text linear layers. verl loads configs registered for AutoModelForImageTextToText
+        with that class (verl.utils.model.get_hf_auto_model_class), so the vision tower is on
+        the actor even when vLLM runs text-only. Other configs load the text model.
+
+        Returns:
+            tuple[int, int]: (actor params, summed in + out features of the non-text
+                            nn.Linear layers; multiply by lora_r for their LoRA params)
+        """
+        try:
+            from transformers import AutoModelForImageTextToText
+        except ImportError:
+            return self.num_params, 0
+        # The checkpoint's own config: the meta model's config can be the text sub-config
+        # (AutoModelForCausalLM builds e.g. Qwen3.5's text model from its Qwen3_5TextConfig)
+        config = AutoConfig.from_pretrained(self.model_path, trust_remote_code=self.trust_remote_code)
+        if type(config) not in AutoModelForImageTextToText._model_mapping.keys():
+            return self.num_params, 0
+        with torch.device('meta'):
+            model = AutoModelForImageTextToText.from_config(config, trust_remote_code=self.trust_remote_code)
+        head = model.get_output_embeddings()
+        non_text = sum(module.in_features + module.out_features for name, module in model.named_modules()
+                       if isinstance(module, torch.nn.Linear) and module is not head
+                       and any(term in name for term in NON_TEXT_MODULE_TERMS))
+        return model.num_parameters(), non_text
 
 
     @override
@@ -1451,7 +1517,7 @@ class GRPOEstimator(BasicEstimator):
         Calculate the VRAM for the model parameters: verl trains in fp32 (with bf16 mixed
         precision), so the base weights and the LoRA weights are fp32, sharded by FSDP.
         """
-        return (self.num_params + self.lora_params) * FLOAT32_BYTES_N / self.num_gpus
+        return (self.actor_params + self.lora_params) * FLOAT32_BYTES_N / self.num_gpus
 
 
     @override
@@ -1473,18 +1539,23 @@ class GRPOEstimator(BasicEstimator):
     @override
     def _calc_intermediate_activations(self):
         """
-        Calculate the VRAM for the checkpointed hidden states of one sequence (bf16, every layer).
-        Together with _calc_outputs this fits the Qwen3-4B actor peaks within -1% to +5%.
+        Calculate the VRAM for the activations of one sequence during the forward/backward pass:
+        the bf16 checkpointed hidden states of every layer plus the block recomputed during
+        backward (VERL_ACTIVATION_BYTES_PER_TOKEN_HIDDEN_LAYER).
         """
-        return self.tokens_per_gpu * FLOAT16_BYTES_N * self.hidden_size * self.num_layers
+        return (self.tokens_per_gpu * VERL_ACTIVATION_BYTES_PER_TOKEN_HIDDEN_LAYER
+                * self.hidden_size * self.num_layers)
 
 
     @override
     def _calc_outputs(self):
         """
-        Calculate the VRAM for the logits of one sequence (fp32 plus a bf16 copy).
+        Calculate the VRAM for the logits during the forward/backward pass. verl's fused kernel
+        (use_fused_kernels=True, set by lora_grpo) works on 512 tokens at a time, so this is one
+        chunk's buffers and doesn't grow with the sequence length.
         """
-        return self.tokens_per_gpu * self._get_vocab_size() * (FLOAT32_BYTES_N + FLOAT16_BYTES_N)
+        chunk = min(self.tokens_per_gpu, VERL_FUSED_LOGITS_CHUNK_TOKENS)
+        return chunk * self._get_vocab_size() * VERL_FUSED_LOGITS_BYTES
 
 
     @override
@@ -1494,11 +1565,15 @@ class GRPOEstimator(BasicEstimator):
             every phase: VERL_RUNTIME_OVERHEAD_BYTES (CUDA contexts, NCCL, allocator slack)
             rollout:     vLLM's reservation, gpu_memory_utilization x gpu_memory
             training:    with num_gpus > 1, FSDP gathering one decoder block and prefetching the next (bf16)
-            weight sync: vLLM's bf16 weights + the params gathered for the sync: the full fp32
-                         model on the first sync with load_format=dummy and num_gpus > 1 (LoRA
-                         and full GRPO), otherwise one bucket at a time for full GRPO and just
-                         the LoRA params for LoRA. The full-GRPO gather hasn't been measured; it
-                         is counted so the estimate errs high (it is the peak from ~7B up).
+            optimizer step: torch AdamW's temporaries, one fp32 copy of the trained params
+                         (sharded). Large for full GRPO (the actor's peak), tiny for LoRA.
+            weight sync: vLLM's bf16 weights + a full fp32 copy of the model, on every sync.
+                         LoRA: collect_lora_params wraps the whole model in FSDP1's
+                         summon_full_params, which materializes every weight in fp32 although
+                         only the adapters are sent. Full GRPO: the FSDP1 state_dict() is
+                         gathered up front. Both happen with any load_format. (layered_summon
+                         would gather one layer at a time, but needs load_format != "dummy" and
+                         more than one FSDP unit, so it fails on 1 GPU.)
         """
         if phase == "rollout":
             return self.gpu_memory_utilization * self.gpu_memory + VERL_RUNTIME_OVERHEAD_BYTES
@@ -1507,12 +1582,9 @@ class GRPOEstimator(BasicEstimator):
             if self.num_gpus > 1:
                 gather = 2 * FLOAT16_BYTES_N * self._cached_or_computed('max_block_params', self._calc_max_block_params)
             return gather + VERL_RUNTIME_OVERHEAD_BYTES
-        if self.load_format == "dummy" and self.num_gpus > 1:
-            synced = self.num_params * FLOAT32_BYTES_N
-        elif not self.lora_r:
-            synced = VERL_SYNC_BUCKET_BYTES
-        else:
-            synced = self.lora_params * FLOAT32_BYTES_N
+        if phase == "optimizer step":
+            return self.num_trainable_params * FLOAT32_BYTES_N / self.num_gpus + VERL_RUNTIME_OVERHEAD_BYTES
+        synced = self.actor_params * FLOAT32_BYTES_N
         vllm_weights = self.num_params * FLOAT16_BYTES_N / self.tensor_parallel_size
         return vllm_weights + synced + VERL_RUNTIME_OVERHEAD_BYTES
 
@@ -1521,14 +1593,16 @@ class GRPOEstimator(BasicEstimator):
     def _calc_subtotal(self):
         """
         Calculate the busiest phase's memory before applying overhead. The model params and
-        optimizer states stay on the GPU throughout; the gradients, activations and outputs
-        only exist while training, and vLLM's reservation only while it is awake.
+        optimizer states stay on the GPU throughout; the gradients only exist while training,
+        the activations and outputs only during the forward/backward pass, and vLLM's
+        reservation only while it is awake.
         """
-        par, opt = self._calc_model_params(), self._calc_optimizer()
+        par, opt, grad = self._calc_model_params(), self._calc_optimizer(), self._calc_gradients()
         self.phases = {
             "rollout": (par, opt, 0, 0, 0, self._calc_additional("rollout")),
-            "training": (par, opt, self._calc_gradients(), self._calc_intermediate_activations(),
+            "training": (par, opt, grad, self._calc_intermediate_activations(),
                          self._calc_outputs(), self._calc_additional("training")),
+            "optimizer step": (par, opt, grad, 0, 0, self._calc_additional("optimizer step")),
             "weight sync": (par, opt, 0, 0, 0, self._calc_additional("weight sync")),
         }
         self.peak_phase = max(self.phases, key=lambda name: sum(self.phases[name]))
@@ -1620,7 +1694,7 @@ def estimate(
     For lora_grpo/grpo (verl backend, see GRPOEstimator), num_gpus is n_gpus,
     max_seq_len is the longest prompt + response (verl trains one sequence per GPU per
     micro-batch), lora_r is the LoRA rank (grpo always uses 0, full GRPO) and the result is
-    per GPU: the busiest of verl's rollout, training and weight-sync phases.
+    per GPU: the busiest of verl's rollout, training, optimizer-step and weight-sync phases.
 
     Return:
         A tuple containing three values:

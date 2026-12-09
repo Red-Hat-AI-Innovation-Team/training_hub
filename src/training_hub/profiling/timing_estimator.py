@@ -1,3 +1,5 @@
+import json
+import time
 import warnings
 import os
 import shutil
@@ -7,7 +9,6 @@ import numpy as np
 from datetime import timedelta
 
 from training_hub import sft, osft, lora_sft
-from training_hub.profiling.memory_estimator import GRPOEstimator
 
 """
 Code assisted by Cursor/Claude4
@@ -415,126 +416,268 @@ def time_estimate_from_file(file_path: str, method: str, sample_frac: float=0.05
     return low_time, high_time
 
 
-# --- lora_grpo / grpo (verl backend) GPU-hours ------------------------------------------
-# Fitted on 5 verl 0.9.1 runs of Qwen/Qwen3-4B on 1 x H100 80GB (lora_r 16-128,
-# prompt_batch_size=100, group_size=8, max_tokens=512, mean prompt 2536 tokens): s/step and
-# GPU-hours within -13% to +21%. Two runs with identical settings except the learning rate
-# differ by 38%, so that's the noise floor of the data.
-
-# GPU-seconds per token (prompt + response, padding excluded, as verl's perf/throughput counts
-# them) for each model parameter and for each LoRA parameter (lora_weight_size x lora_r).
-# Least-squares fit of s/step / tokens per step over the 5 Qwen3-4B runs. The LoRA term is
-# what makes r=128 1.4x slower per token than r=16, although its FLOPs are tiny.
-GRPO_SECONDS_PER_TOKEN_PER_PARAM: float = 1.449e-13
-GRPO_SECONDS_PER_TOKEN_PER_LORA_PARAM: float = 1.147e-12
-
-# Spread of measured / predicted step time over the 5 runs (0.87-1.21), widened slightly.
-GRPO_TIME_LOW_MULTIPLIER: float = 0.85
-GRPO_TIME_HIGH_MULTIPLIER: float = 1.25
-
-# Mean response length as a share of max_tokens when it isn't given: 211-295 of 512 tokens
-# in the 5 runs (responses get shorter as training goes on).
-DEFAULT_RESPONSE_SHARE: float = 0.5
-
-
-def estimate_grpo_cost(
-        model_path: str,
-        mean_prompt_tokens: float,
-        mean_response_tokens: float | None = None,
-        max_tokens: int = 512,
-        num_steps: int | None = None,
-        num_prompts: int | None = None,
-        num_iterations: int = 15,
-        prompt_batch_size: int = 100,
-        group_size: int = 8,
-        n_gpus: int = 1,
-        lora_r: int | None = 16,
-        gpu_hour_price: float | None = None,
-        verbose: int = 1,
-        trust_remote_code: bool = False,
-    ) -> dict:
+class GRPOTimingEstimatorExperimental(TimingEstimatorExperimental):
     """
-    Estimate the GPU time (and optionally the price) of a lora_grpo / grpo run on verl.
+    An experimental class for estimating the runtime of a lora_grpo / grpo run (verl backend),
+    the same way TimingEstimatorExperimental does for SFT and OSFT: it trains for 1 epoch on a
+    random sample of the dataset, times the run and extrapolates to the full dataset.
 
-    GPU-seconds per step = tokens per step x (GRPO_SECONDS_PER_TOKEN_PER_PARAM x params +
-    GRPO_SECONDS_PER_TOKEN_PER_LORA_PARAM x LoRA params), where tokens per step =
-    prompt_batch_size x group_size x (mean prompt + mean response tokens). Fitted on Qwen3-4B
-    on 1 x H100 (see the constants above). The time is assumed to scale with the model size
-    and to divide evenly across GPUs; neither has been measured yet.
+    The time per step comes from the steps' wall times in training_metrics.jsonl. Everything
+    else in the sample run (data preparation, model loading, vLLM start-up), and the first
+    step's excess over the later steps (CUDA graph capture, compilation), counts as warmup,
+    which a full run pays once.
 
-    Args:
-        model_path (str): HuggingFace model path
-        mean_prompt_tokens (float): Mean prompt length in tokens (chat template included)
-        mean_response_tokens (float | None): Mean response length. None means
-                        DEFAULT_RESPONSE_SHARE x max_tokens.
-        max_tokens (int): lora_grpo's max_tokens (max response length)
-        num_steps (int | None): Training steps. If None, it is worked out from num_prompts.
-        num_prompts (int | None): Prompts left after verl's length filter. verl drops the last
-                        partial batch, so steps = num_iterations x (num_prompts // prompt_batch_size).
-        num_iterations (int): Epochs (lora_grpo's num_iterations)
+    Args (in addition to the lora_grpo kwargs, passed through):
+        model_path (str): HuggingFace model path to the model to train
+        num_gpus (int): Number of GPUs to use for training (lora_grpo's n_gpus, default: 1)
+        dataset_dir (str | None): The path to the jsonl dataset to use for the estimation
+                            (None: only estimate_from_file will be used)
+        sample_frac (float): The fraction of the dataset that will be used for the estimation.
+                            The sample is raised to 2 prompt batches if it is smaller, since verl
+                            drops the last partial batch and the first step includes warmup.
+        ckpt_dir (str): The name of the directory to save the data to. It will be created if it doesn't exist
+        clean_up_artifacts (bool): If set to True, delete all files generated during training.
+                                    **This will delete the contents of ckpt_dir!**
+        verbose (int): The level of verbosity to print out. Set to 0 for no printing,
+                        set to 1 to print out results to console.
         prompt_batch_size (int): Prompts per step
         group_size (int): Rollouts per prompt
-        n_gpus (int): GPUs used
-        lora_r (int | None): LoRA rank, 0 or None for full GRPO
-        gpu_hour_price (float | None): Price of one GPU-hour, to also return the cost
-        verbose (int): 0 for no printing, 1 to print a summary
-        trust_remote_code (bool): Whether to allow custom model code from the Hub
-
-    Returns:
-        dict: num_steps, rollouts, tokens_per_step, seconds_per_step, tokens_per_second_per_gpu,
-              gpu_hours and wall_hours (each low / expected / high), and cost if gpu_hour_price is set
+        n_train (int): lora_grpo's n_train: the full run trains on at most this many prompts
+        lora_r (int): LoRA rank, 0 for full GRPO
     """
-    if num_steps is None:
-        if num_prompts is None:
-            raise ValueError("Either num_steps or num_prompts must be provided")
-        if num_iterations <= 0:
-            raise ValueError(f"num_iterations must be positive, got {num_iterations}")
-        if num_prompts < prompt_batch_size:
-            raise ValueError(f"The run has no steps: num_prompts ({num_prompts}) must be at least "
-                             f"prompt_batch_size ({prompt_batch_size})")
-        num_steps = num_iterations * (num_prompts // prompt_batch_size)
-    elif num_steps <= 0:
-        raise ValueError(f"num_steps must be positive, got {num_steps}")
-    if lora_r is None:
-        lora_r = 0  # as in the verl backend, None means full GRPO
-    if mean_response_tokens is None:
-        mean_response_tokens = DEFAULT_RESPONSE_SHARE * max_tokens
-    if not lora_r:
-        warnings.warn("Full GRPO (lora_r=0) time is extrapolated from LoRA runs; no full GRPO run has been measured.",
-                      stacklevel=2)
+    def __init__(self,
+                model_path: str,
+                num_gpus: int=1,
+                dataset_dir: str | None="train.jsonl",
+                sample_frac: float=0.05,
+                ckpt_dir: str='grpo_timing_temp_ckpts',
+                clean_up_artifacts=False,
+                verbose=1,
+                prompt_batch_size: int=100,
+                group_size: int=8,
+                n_train: int=5000,
+                lora_r: int=16,
+                **grpo_kwargs,
+                ):
 
-    sizes = GRPOEstimator(num_gpus=n_gpus, model_path=model_path, max_seq_len=1, lora_r=lora_r,
-                          verbose=0, trust_remote_code=trust_remote_code)
-    seconds_per_token = (GRPO_SECONDS_PER_TOKEN_PER_PARAM * sizes.num_params
-                         + GRPO_SECONDS_PER_TOKEN_PER_LORA_PARAM * sizes.lora_params)
-    rollouts_per_step = prompt_batch_size * group_size
-    tokens_per_step = rollouts_per_step * (mean_prompt_tokens + mean_response_tokens)
-    gpu_seconds = tokens_per_step * seconds_per_token
-    bands = (GRPO_TIME_LOW_MULTIPLIER, 1.0, GRPO_TIME_HIGH_MULTIPLIER)
+        warnings.warn("This is an experimental class for timing estimation. The proposed estimates may vary greatly from your actual time.")
 
-    def triple(value: float) -> tuple[float, float, float]:
-        return tuple(value * band for band in bands)
+        self.sample_frac = sample_frac
+        self.remaining_frac = 1.0 - sample_frac
+        self.clean_up_artifacts = clean_up_artifacts
+        self.verbose = verbose
+        self.prompt_batch_size = prompt_batch_size
+        self.n_train = n_train
+        if dataset_dir is None:  # only estimate_from_file will be used
+            return
 
-    seconds_per_step = triple(gpu_seconds / n_gpus)
-    gpu_hours = triple(gpu_seconds * num_steps / 3600)
-    result = {
-        "num_steps": num_steps,
-        "rollouts": num_steps * rollouts_per_step,
-        "tokens_per_step": tokens_per_step,
-        "seconds_per_step": seconds_per_step,
-        # Low throughput goes with the high time band, so the bands are reversed here
-        "tokens_per_second_per_gpu": tuple(1 / (seconds_per_token * band) for band in reversed(bands)),
-        "gpu_hours": gpu_hours,
-        "wall_hours": tuple(hours / n_gpus for hours in gpu_hours),
-    }
-    if gpu_hour_price is not None:
-        result["cost"] = tuple(hours * gpu_hour_price for hours in gpu_hours)
+        # Sample the data (at least 2 prompt batches) and work out the fraction actually used
+        self.form_data_subset(dataset_dir)
 
-    if verbose > 0:
-        low, mid, high = gpu_hours
-        print(f"{model_path}: {num_steps} steps x {rollouts_per_step} rollouts, "
-              f"~{mid:.1f} GPU-hours ({low:.1f} - {high:.1f}) on {n_gpus} GPU(s), "
-              f"~{seconds_per_step[1]:.0f} s/step")
-        if gpu_hour_price is not None:
-            print(f"Cost: ~{result['cost'][1]:.2f} ({result['cost'][0]:.2f} - {result['cost'][2]:.2f})")
-    return result
+        try: os.mkdir(ckpt_dir)
+        except FileExistsError: pass
+        # A previous run's artifacts would corrupt the estimate: verl resumes from its
+        # checkpoints (resume_mode=auto) and trains few or no steps, and the verl backend
+        # appends to training_metrics.jsonl, so the old run's step times would be read.
+        stale = [name for name in ('checkpoints', 'training_metrics.jsonl')
+                 if os.path.exists(os.path.join(ckpt_dir, name))]
+        if stale:
+            raise ValueError(f"ckpt_dir {ckpt_dir!r} has artifacts from a previous run ({', '.join(stale)}); "
+                             "delete them or pass a new ckpt_dir.")
+
+        self.training_kwargs = {
+            'model_path': model_path,
+            'data_path': 'temp_data.jsonl',
+            'ckpt_output_dir': ckpt_dir,
+            'num_iterations': 1,
+            'n_train': self.num_samples,
+            'n_val': 0,
+            'prompt_batch_size': prompt_batch_size,
+            'group_size': group_size,
+            'lora_r': lora_r,
+            'n_gpus': num_gpus,
+            'backend': 'verl',
+            **grpo_kwargs,
+        }
+        # Don't save intermediate checkpoints during the sample run
+        self.training_kwargs['verl_overrides'] = list(grpo_kwargs.get('verl_overrides') or []) + ["trainer.save_freq=-1"]
+
+
+    def form_data_subset(self, dataset_dir: str):
+        """
+        Sample sample_frac of the prompts the full run would use (the first n_train), but at
+        least 2 prompt batches, and record the fraction actually sampled.
+        """
+        data = pd.read_json(path_or_buf=dataset_dir, lines=True)
+        full = min(len(data), self.n_train)
+        if full < 2 * self.prompt_batch_size:
+            raise ValueError(f"The dataset has {full} usable prompts; the estimate needs at least 2 prompt batches "
+                             f"({2 * self.prompt_batch_size}). Lower prompt_batch_size or add data.")
+        num = max(round(full * self.sample_frac), 2 * self.prompt_batch_size)
+        if num > round(full * self.sample_frac):
+            warnings.warn(f"sample_frac={self.sample_frac} gives fewer than 2 prompt batches; sampling {num} of {full} prompts.")
+        sampled_data = data.iloc[:full].sample(n=num, axis=0)
+        self.num_samples = num
+        self.sample_frac = num / full
+        self.remaining_frac = 1.0 - self.sample_frac
+        sampled_data.to_json(path_or_buf='temp_data.jsonl', lines=True, orient='records')
+
+
+    def estimate(self, num_epochs: int=1):
+        """
+        Perform the timing estimation.
+
+        Args:
+            num_epochs (int): The number of epochs (lora_grpo's num_iterations) of the full run
+                            (the sample run only trains for 1 epoch)
+
+        Returns:
+            low_time (timedelta): The lower bound of the estimated time.
+            high_time (timedelta): The upper bound of the estimated time.
+        """
+        from training_hub import lora_grpo
+
+        start = time.time()
+        _ = lora_grpo(**self.training_kwargs)
+        wall_time = time.time() - start
+
+        # Record the sample run's wall time next to its metrics, for estimate_from_file
+        metrics_path = os.path.join(self.training_kwargs['ckpt_output_dir'], 'training_metrics.jsonl')
+        with open(metrics_path + '.timing.json', 'w') as f:
+            json.dump({'wall_time_s': wall_time, 'sample_frac': self.sample_frac}, f)
+
+        low_time, high_time = self.estimate_from_file(metrics_path, num_epochs)
+
+        if self.clean_up_artifacts: self._clean_artifacts()
+
+        return low_time, high_time
+
+
+    def estimate_from_file(self, file_path: str, num_epochs: int=1):
+        """
+        Use a lora_grpo run's training_metrics.jsonl to estimate the time needed for a full run.
+        If the run's wall time was recorded (training_metrics.jsonl.timing.json, written by
+        estimate), the time outside the steps counts as warmup; otherwise warmup is 0. That
+        file also records the fraction of the data actually sampled (form_data_subset raises
+        the sample to 2 prompt batches), which then replaces the sample_frac given here.
+
+        Args:
+            file_path (str): The path to training_metrics.jsonl.
+            num_epochs (int): The number of epochs of the full run
+        """
+        timing_path = file_path + '.timing.json'
+        if os.path.exists(timing_path):
+            with open(timing_path) as f:
+                recorded_frac = json.load(f).get('sample_frac')
+            if recorded_frac is not None:
+                if not math.isclose(recorded_frac, self.sample_frac):
+                    warnings.warn(f"Using the sample fraction recorded with the run ({recorded_frac:.4g}) "
+                                  f"instead of sample_frac={self.sample_frac}.")
+                self.sample_frac = recorded_frac
+                self.remaining_frac = 1.0 - recorded_frac
+
+        warmup_time, final_time, total_steps = self._grpo_metrics_parse(file_path)
+
+        if self.verbose > 0:
+            print("Time estimation for 1 epoch:")
+        low_time, high_time = self.time_report(warmup_time, final_time, total_steps)
+
+        if num_epochs > 1:
+            if self.verbose > 0:
+                print("Time estimation for " + str(num_epochs) + " epochs:")
+            # warmup is paid once; the steps repeat every epoch
+            low_time, high_time = self.time_report(warmup_time, warmup_time + (final_time - warmup_time) * num_epochs,
+                                                   total_steps * num_epochs)
+
+        return low_time, high_time
+
+
+    def _grpo_metrics_parse(self, file_path: str):
+        """
+        Parse training_metrics.jsonl (written by the verl backend, one line per step)
+
+        Returns:
+            warmup_time (float): The time spent outside the steps (0 if the wall time wasn't
+                                recorded), plus the first step's excess over the later steps.
+            final_time (float): The wall time of the sample run.
+            total_steps (int): The number of steps in the sample run.
+        """
+        step_times = {}
+        with open(file_path, 'r') as f:
+            for line in f:
+                if line.strip():
+                    entry = json.loads(line)
+                    if entry.get('wall_time_s') is not None:
+                        step_times[entry['step']] = float(entry['wall_time_s'])
+        if not step_times:
+            raise ValueError(f"No step times (wall_time_s) found in {file_path}")
+        steps_time = sum(step_times.values())
+
+        timing_path = file_path + '.timing.json'
+        if os.path.exists(timing_path):
+            with open(timing_path) as f:
+                final_time = max(json.load(f)['wall_time_s'], steps_time)
+        else:
+            final_time = steps_time
+        warmup_time = final_time - steps_time
+        # The first step also captures vLLM's CUDA graphs and compiles kernels (~2x a normal
+        # step): its excess over the later steps is warmup, paid once per run
+        times = [step_times[step] for step in sorted(step_times)]
+        if len(times) > 1:
+            warmup_time += max(times[0] - sum(times[1:]) / len(times[1:]), 0.0)
+        return warmup_time, final_time, len(step_times)
+
+
+def time_estimate_grpo(model_path: str,
+                dataset_dir: str,
+                num_gpus: int=1,
+                prompt_batch_size: int=100,
+                group_size: int=8,
+                n_train: int=5000,
+                lora_r: int=16,
+                sample_frac: float=0.05,
+                ckpt_dir: str='grpo_timing_temp_ckpts',
+                num_epochs: int=15,
+                clean_up_artifacts: bool=True,
+                verbose: int=1,
+                **grpo_kwargs,
+                ):
+    """
+    Convenience function for estimating the time needed for a lora_grpo / grpo run (verl
+    backend): trains 1 epoch on a sample of the dataset and extrapolates, like time_estimate.
+    num_epochs is the full run's num_iterations; other lora_grpo kwargs (max_tokens,
+    max_prompt_length, reward_fn, gpu_memory_utilization, ...) are passed through and should
+    match the full run.
+    """
+
+    estimator = GRPOTimingEstimatorExperimental(model_path=model_path,
+                num_gpus=num_gpus,
+                dataset_dir=dataset_dir,
+                sample_frac=sample_frac,
+                ckpt_dir=ckpt_dir,
+                clean_up_artifacts=clean_up_artifacts,
+                verbose=verbose,
+                prompt_batch_size=prompt_batch_size,
+                group_size=group_size,
+                n_train=n_train,
+                lora_r=lora_r,
+                **grpo_kwargs)
+
+    low_time, high_time = estimator.estimate(num_epochs=num_epochs)
+
+    return low_time, high_time
+
+
+def time_estimate_grpo_from_file(file_path: str, sample_frac: float=0.05, num_epochs: int=15, verbose: int=1):
+    """
+    Convenience function for estimating the time needed for a full lora_grpo / grpo run, based
+    on the training_metrics.jsonl of a run on sample_frac of the data
+    """
+
+    estimator = GRPOTimingEstimatorExperimental(model_path="", dataset_dir=None,
+                sample_frac=sample_frac,
+                verbose=verbose)
+
+    low_time, high_time = estimator.estimate_from_file(file_path=file_path, num_epochs=num_epochs)
+
+    return low_time, high_time
