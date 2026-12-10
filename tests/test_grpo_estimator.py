@@ -6,6 +6,8 @@ formulas' structure. Time: a fake lora_grpo writes the step times.
 """
 
 import copy
+import json
+import os
 
 import pytest
 from transformers import Qwen2Config
@@ -128,7 +130,10 @@ def test_actor_peaks_match_the_measured_bytes_per_param(configs):
 @pytest.fixture
 def vlm_config(monkeypatch, tmp_path):
     """A tiny Qwen3.5 (image-text) config: verl's actor loads it with its vision tower."""
-    from transformers import Qwen3_5Config
+    transformers = pytest.importorskip("transformers")
+    Qwen3_5Config = getattr(transformers, "Qwen3_5Config", None)
+    if Qwen3_5Config is None:  # added in transformers 5.x; pyproject allows >=4.57.6
+        pytest.skip("this transformers version has no Qwen3_5Config")
 
     config = Qwen3_5Config(
         text_config=dict(hidden_size=64, intermediate_size=128, num_hidden_layers=4, num_attention_heads=4,
@@ -234,7 +239,7 @@ def sample_run(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     with open("train.jsonl", "w") as f:
         for i in range(400):
-            f.write(json.dumps({"messages": [{"role": "user", "content": f"q{i}"}], "ground_truth": ""}) + "\n")
+            f.write(json.dumps({"question": f"q{i}", "ground_truth": ""}) + "\n")
     calls = []
 
     def fake_lora_grpo(**kwargs):
@@ -256,8 +261,9 @@ def test_measured_estimate_trains_one_epoch_on_a_sample(sample_run):
     assert kwargs["num_iterations"] == 1 and kwargs["n_val"] == 0
     assert kwargs["n_train"] == 40  # 10% of 400 prompts
     assert (kwargs["prompt_batch_size"], kwargs["group_size"], kwargs["max_tokens"]) == (10, 4, 256)
-    assert "trainer.save_freq=-1" in kwargs["verl_overrides"]
-    assert sum(1 for _ in open("temp_data.jsonl")) == 40
+    assert kwargs["data_path"] == os.path.join("grpo_timing_temp_ckpts", "sample_data.jsonl")
+    assert sum(1 for _ in open(kwargs["data_path"])) == 40
+    assert "verl_overrides" not in kwargs
 
 
 def test_measured_estimate_extrapolates_like_time_report(sample_run):
@@ -282,7 +288,8 @@ def test_clean_up_removes_the_sample_and_the_run(sample_run):
 
     te.time_estimate_grpo("m", "train.jsonl", prompt_batch_size=10, sample_frac=0.1, verbose=0,
                           ckpt_dir="tmp_ckpts", clean_up_artifacts=True)
-    assert not os.path.exists("temp_data.jsonl") and not os.path.exists("tmp_ckpts")
+    assert not os.path.exists("tmp_ckpts")
+    assert os.path.exists("train.jsonl")  # the source dataset is untouched
 
 
 def test_small_samples_grow_to_two_batches(sample_run):
@@ -341,3 +348,82 @@ def test_from_file_uses_the_recorded_sample_fraction(sample_run):
                                                       sample_frac=0.05, num_epochs=1, verbose=0)
     assert low_file == low_run
     assert low_run.total_seconds() == pytest.approx(70 + 4 / 0.25 * 0.75 * 10, abs=1)
+
+
+@pytest.mark.parametrize("kwarg", [dict(ckpt_output_dir="existing_run"), dict(data_path="other.jsonl"),
+                                   dict(num_iterations=3)])
+def test_kwargs_the_sample_run_owns_raise(sample_run, kwarg):
+    """A ckpt_output_dir override would skip the stale-artifact check (and be deleted by the
+    clean-up); num_iterations > 1 would be read as one sampled epoch."""
+    with pytest.raises(ValueError, match="can't be passed to the timing estimator"):
+        te.time_estimate_grpo("m", "train.jsonl", prompt_batch_size=10, verbose=0, **kwarg)
+    assert sample_run == [] and not os.path.exists("grpo_timing_temp_ckpts")
+
+
+def test_the_sample_fraction_counts_whole_batches(sample_run):
+    """400 prompts at 15 per batch: verl trains 26 batches (the partial one is dropped);
+    10% of them is 3 batches, so the sample is 45 prompts and 3/26 of the steps."""
+    te.time_estimate_grpo("m", "train.jsonl", prompt_batch_size=15, sample_frac=0.1, num_epochs=1, verbose=0,
+                          clean_up_artifacts=False)
+    assert sample_run[0]["n_train"] == 45
+    with open("grpo_timing_temp_ckpts/training_metrics.jsonl.timing.json") as f:
+        assert json.load(f)["sample_frac"] == pytest.approx(3 / 26)
+
+
+def test_multi_turn_traces_are_counted_as_per_turn_prompts(sample_run):
+    """The backend splits each tool-call trace into one prompt per call before n_train, so 100
+    traces with 2 calls are 200 prompts: 20 batches of 10, and a 10% sample is 2 batches."""
+    def call(name):
+        return {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": name, "arguments": "{}"}}]}
+    trace = {"messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "u"},
+                          call("a"), {"role": "tool", "content": "r"}, call("b"), {"role": "tool", "content": "r"},
+                          {"role": "assistant", "content": "done"}]}
+    with open("traces.jsonl", "w") as f:
+        f.write("".join(json.dumps(trace) + "\n" for _ in range(100)))
+    te.time_estimate_grpo("m", "traces.jsonl", prompt_batch_size=10, sample_frac=0.1, num_epochs=1, verbose=0,
+                          clean_up_artifacts=False)
+    (kwargs,) = sample_run
+    assert kwargs["n_train"] == 20
+    with open(kwargs["data_path"]) as f:
+        rows = [json.loads(line) for line in f]
+    assert len(rows) == 20 and all("target_tool_name" in row for row in rows)  # already split, single-turn
+    with open("grpo_timing_temp_ckpts/training_metrics.jsonl.timing.json") as f:
+        assert json.load(f)["sample_frac"] == pytest.approx(2 / 20)
+
+
+def test_the_sample_never_overwrites_the_dataset(sample_run):
+    """The sample goes to a file inside ckpt_dir, written only after the stale-artifact check."""
+    os.rename("train.jsonl", "temp_data.jsonl")
+    original = open("temp_data.jsonl").read()
+    te.time_estimate_grpo("m", "temp_data.jsonl", prompt_batch_size=10, sample_frac=0.1, verbose=0,
+                          clean_up_artifacts=True)
+    assert open("temp_data.jsonl").read() == original
+
+    os.makedirs("stale")
+    open("stale/training_metrics.jsonl", "w").close()
+    with pytest.raises(ValueError, match="artifacts from a previous run"):
+        te.time_estimate_grpo("m", "temp_data.jsonl", prompt_batch_size=10, verbose=0, ckpt_dir="stale")
+    assert not os.path.exists("stale/sample_data.jsonl")
+
+
+@pytest.mark.parametrize("num_epochs, saves", [(1, 1), (3, 3)])
+def test_checkpoint_saves_are_counted_per_full_run_save(tmp_path, num_epochs, saves):
+    """verl's step time includes the checkpoint save. The sample (4 of 40 steps, one 6 s save
+    at its last step) must not scale that save by 10: the full run saves once per epoch."""
+    path = tmp_path / "training_metrics.jsonl"
+    path.write_text("".join(json.dumps({"step": i, "wall_time_s": 10.0 + (6.0 if i == 4 else 0.0),
+                                        **({"save_checkpoint_s": 6.0} if i == 4 else {})}) + "\n"
+                            for i in range(1, 5)))
+    (tmp_path / "training_metrics.jsonl.timing.json").write_text(json.dumps(
+        {"wall_time_s": 76.0, "sample_frac": 0.1, "full_prompts": 400, "prompt_batch_size": 10, "saves_per_epoch": 1}))
+    low, _ = te.time_estimate_grpo_from_file(str(path), sample_frac=0.1, num_epochs=num_epochs, verbose=0)
+    # 30 s set-up once + 40 steps x 10 s per epoch + one 6 s save per epoch
+    assert low.total_seconds() == pytest.approx(30 + num_epochs * 40 * 10 + saves * 6, abs=1)
+
+
+def test_the_report_names_the_epoch_count(tmp_path, capsys):
+    path = tmp_path / "training_metrics.jsonl"
+    path.write_text("".join(json.dumps({"step": i, "wall_time_s": 20.0}) + "\n" for i in (1, 2)))
+    te.time_estimate_grpo_from_file(str(path), sample_frac=0.5, num_epochs=3, verbose=1)
+    out = capsys.readouterr().out
+    assert "for 3 epochs:" in out and "for 1 epoch:" not in out

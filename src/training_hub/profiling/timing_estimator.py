@@ -181,7 +181,8 @@ class TimingEstimatorExperimental:
         if num_epochs > 1:
             if self.verbose > 0:
                 print("Time estimation for " + str(num_epochs) + " epochs:")
-            low_time, high_time = self.time_report(warmup_time, final_time * num_epochs, total_steps * num_epochs)  
+            low_time, high_time = self.time_report(warmup_time, final_time * num_epochs, total_steps * num_epochs,
+                                                   num_epochs=num_epochs)
 
         return low_time, high_time
 
@@ -312,14 +313,16 @@ class TimingEstimatorExperimental:
         if len(sub_sec) == 1: sub_sec = '0' + sub_sec
         return sub_hrs, sub_min, sub_sec
 
-    def time_report(self, warmup_time, final_time, total_steps):
+    def time_report(self, warmup_time, final_time, total_steps, num_epochs: int=1, extra_time: float=0.0):
         """
         Report the estimated time needed for the full fine-tuning process.
 
         Args:
             warmup_time (float): The time needed before training begins.
-            avg_total_len (float): The average time needed per step.
+            final_time (float): The wall time of the sampled training process.
             total_steps (int): The number of steps in the training process.
+            num_epochs (int): The number of epochs the estimate covers (only used for the label)
+            extra_time (float): Time added once to the estimate (e.g. the full run's checkpoint saves)
 
         Returns:
             low_time (timedelta): The lower bound of the estimated time.
@@ -333,7 +336,7 @@ class TimingEstimatorExperimental:
         additional_time = remaining_steps * true_time_per_iter
 
         # Use this value to create low and high bounds for the time needed
-        subtotal_time = int(final_time + additional_time)
+        subtotal_time = int(final_time + additional_time + extra_time)
         total_time = int(subtotal_time * 1.1)
 
         # Convert each of these times into hrs/min/sec
@@ -349,7 +352,8 @@ class TimingEstimatorExperimental:
         tot_sec = str(total_time % 60)
         if len(tot_sec) == 1: tot_sec = '0' + tot_sec
 
-        res_string = "Estimated Training Range In Hours:Minutes:Seconds for 1 epoch: "  + \
+        epochs_label = "1 epoch" if num_epochs == 1 else f"{num_epochs} epochs"
+        res_string = "Estimated Training Range In Hours:Minutes:Seconds for " + epochs_label + ": " + \
             sub_hrs + ":" + sub_min + ":" + sub_sec + " — " + \
             tot_hrs + ":" + tot_min + ":" + tot_sec
 
@@ -425,7 +429,8 @@ class GRPOTimingEstimatorExperimental(TimingEstimatorExperimental):
     The time per step comes from the steps' wall times in training_metrics.jsonl. Everything
     else in the sample run (data preparation, model loading, vLLM start-up), and the first
     step's excess over the later steps (CUDA graph capture, compilation), counts as warmup,
-    which a full run pays once.
+    which a full run pays once. Checkpoint saves (inside verl's step time) are taken out of the
+    step times and added back once per save the full run makes.
 
     Args (in addition to the lora_grpo kwargs, passed through):
         model_path (str): HuggingFace model path to the model to train
@@ -433,9 +438,10 @@ class GRPOTimingEstimatorExperimental(TimingEstimatorExperimental):
         dataset_dir (str | None): The path to the jsonl dataset to use for the estimation
                             (None: only estimate_from_file will be used)
         sample_frac (float): The fraction of the dataset that will be used for the estimation.
-                            The sample is raised to 2 prompt batches if it is smaller, since verl
+                            The sample is a whole number of prompt batches, at least 2, since verl
                             drops the last partial batch and the first step includes warmup.
-        ckpt_dir (str): The name of the directory to save the data to. It will be created if it doesn't exist
+        ckpt_dir (str): The directory for the sample run (lora_grpo's ckpt_output_dir) and the
+                        sampled data. It will be created if it doesn't exist.
         clean_up_artifacts (bool): If set to True, delete all files generated during training.
                                     **This will delete the contents of ckpt_dir!**
         verbose (int): The level of verbosity to print out. Set to 0 for no printing,
@@ -445,6 +451,11 @@ class GRPOTimingEstimatorExperimental(TimingEstimatorExperimental):
         n_train (int): lora_grpo's n_train: the full run trains on at most this many prompts
         lora_r (int): LoRA rank, 0 for full GRPO
     """
+    # Set by the estimator itself; overriding them would point the run (or the clean-up) at
+    # other files, or train more than the one sampled epoch.
+    RESERVED_KWARGS = ('ckpt_output_dir', 'data_path', 'num_iterations')
+    SAMPLE_FILE = 'sample_data.jsonl'
+
     def __init__(self,
                 model_path: str,
                 num_gpus: int=1,
@@ -468,11 +479,14 @@ class GRPOTimingEstimatorExperimental(TimingEstimatorExperimental):
         self.verbose = verbose
         self.prompt_batch_size = prompt_batch_size
         self.n_train = n_train
+        self.saves_per_epoch = grpo_kwargs.get('saves_per_epoch', 1)
         if dataset_dir is None:  # only estimate_from_file will be used
             return
 
-        # Sample the data (at least 2 prompt batches) and work out the fraction actually used
-        self.form_data_subset(dataset_dir)
+        reserved = [k for k in self.RESERVED_KWARGS if k in grpo_kwargs]
+        if reserved:
+            raise ValueError(f"{', '.join(reserved)} can't be passed to the timing estimator: it sets them for the "
+                             "sample run (use ckpt_dir, dataset_dir and num_epochs instead).")
 
         try: os.mkdir(ckpt_dir)
         except FileExistsError: pass
@@ -485,9 +499,15 @@ class GRPOTimingEstimatorExperimental(TimingEstimatorExperimental):
             raise ValueError(f"ckpt_dir {ckpt_dir!r} has artifacts from a previous run ({', '.join(stale)}); "
                              "delete them or pass a new ckpt_dir.")
 
+        # Sample the data (whole prompt batches, at least 2) into a file this estimator owns
+        self.sample_path = os.path.join(ckpt_dir, self.SAMPLE_FILE)
+        if os.path.abspath(self.sample_path) == os.path.abspath(dataset_dir):
+            raise ValueError(f"dataset_dir {dataset_dir!r} is the estimator's own sample file; move it out of ckpt_dir.")
+        self.form_data_subset(dataset_dir, grpo_kwargs)
+
         self.training_kwargs = {
             'model_path': model_path,
-            'data_path': 'temp_data.jsonl',
+            'data_path': self.sample_path,
             'ckpt_output_dir': ckpt_dir,
             'num_iterations': 1,
             'n_train': self.num_samples,
@@ -499,28 +519,54 @@ class GRPOTimingEstimatorExperimental(TimingEstimatorExperimental):
             'backend': 'verl',
             **grpo_kwargs,
         }
-        # Don't save intermediate checkpoints during the sample run
-        self.training_kwargs['verl_overrides'] = list(grpo_kwargs.get('verl_overrides') or []) + ["trainer.save_freq=-1"]
 
 
-    def form_data_subset(self, dataset_dir: str):
+    def _clean_artifacts(self):
         """
-        Sample sample_frac of the prompts the full run would use (the first n_train), but at
-        least 2 prompt batches, and record the fraction actually sampled.
+        Clean out any files generated during training (the sample file is inside ckpt_dir).
         """
-        data = pd.read_json(path_or_buf=dataset_dir, lines=True)
-        full = min(len(data), self.n_train)
-        if full < 2 * self.prompt_batch_size:
+        shutil.rmtree(self.training_kwargs['ckpt_output_dir'])
+
+
+    @staticmethod
+    def _decomposes_traces(records: list[dict], grpo_kwargs: dict) -> bool:
+        """
+        Whether lora_grpo's verl backend splits these records into one prompt per tool call
+        (tool-call mode, local multi-turn traces) before applying n_train.
+        """
+        reward_type = grpo_kwargs.get('reward_type', 'tool_call')
+        if grpo_kwargs.get('reward_fn') is not None or reward_type != 'tool_call' or not records:
+            return False
+        single_turn_fields = {"question", "tools", "target_tool_name", "target_arguments"}
+        return "messages" in records[0] and not single_turn_fields.issubset(records[0].keys())
+
+
+    def form_data_subset(self, dataset_dir: str, grpo_kwargs: dict | None=None):
+        """
+        Sample sample_frac of the prompts the full run would use (the first n_train), as a whole
+        number of prompt batches (at least 2), and record the fraction of training steps sampled.
+        Multi-turn tool-call traces are first split into per-turn prompts, as the backend does.
+        """
+        records = pd.read_json(path_or_buf=dataset_dir, lines=True).to_dict(orient='records')
+        if self._decomposes_traces(records, grpo_kwargs or {}):
+            from training_hub.algorithms.lora_grpo import _decompose_multiturn_traces
+            records = _decompose_multiturn_traces(records)
+        full = min(len(records), self.n_train)
+        full_batches = full // self.prompt_batch_size  # verl drops the last partial batch
+        if full_batches < 2:
             raise ValueError(f"The dataset has {full} usable prompts; the estimate needs at least 2 prompt batches "
                              f"({2 * self.prompt_batch_size}). Lower prompt_batch_size or add data.")
-        num = max(round(full * self.sample_frac), 2 * self.prompt_batch_size)
-        if num > round(full * self.sample_frac):
-            warnings.warn(f"sample_frac={self.sample_frac} gives fewer than 2 prompt batches; sampling {num} of {full} prompts.")
-        sampled_data = data.iloc[:full].sample(n=num, axis=0)
+        sample_batches = max(round(full_batches * self.sample_frac), 2)
+        if sample_batches > round(full_batches * self.sample_frac):
+            warnings.warn(f"sample_frac={self.sample_frac} gives fewer than 2 prompt batches; sampling "
+                          f"{sample_batches} of {full_batches} batches.")
+        num = sample_batches * self.prompt_batch_size
+        sampled = pd.DataFrame(records[:full]).sample(n=num, axis=0)
         self.num_samples = num
-        self.sample_frac = num / full
+        self.full_prompts = full
+        self.sample_frac = sample_batches / full_batches
         self.remaining_frac = 1.0 - self.sample_frac
-        sampled_data.to_json(path_or_buf='temp_data.jsonl', lines=True, orient='records')
+        sampled.to_json(path_or_buf=self.sample_path, lines=True, orient='records')
 
 
     def estimate(self, num_epochs: int=1):
@@ -541,10 +587,11 @@ class GRPOTimingEstimatorExperimental(TimingEstimatorExperimental):
         _ = lora_grpo(**self.training_kwargs)
         wall_time = time.time() - start
 
-        # Record the sample run's wall time next to its metrics, for estimate_from_file
+        # Record the sample run's wall time and shape next to its metrics, for estimate_from_file
         metrics_path = os.path.join(self.training_kwargs['ckpt_output_dir'], 'training_metrics.jsonl')
         with open(metrics_path + '.timing.json', 'w') as f:
-            json.dump({'wall_time_s': wall_time, 'sample_frac': self.sample_frac}, f)
+            json.dump({'wall_time_s': wall_time, 'sample_frac': self.sample_frac, 'full_prompts': self.full_prompts,
+                       'prompt_batch_size': self.prompt_batch_size, 'saves_per_epoch': self.saves_per_epoch}, f)
 
         low_time, high_time = self.estimate_from_file(metrics_path, num_epochs)
 
@@ -553,22 +600,36 @@ class GRPOTimingEstimatorExperimental(TimingEstimatorExperimental):
         return low_time, high_time
 
 
+    @staticmethod
+    def _full_run_saves(full_prompts: int, prompt_batch_size: int, saves_per_epoch: int, num_epochs: int) -> int:
+        """
+        The number of checkpoint saves of the full run: lora_grpo's verl backend sets
+        save_freq = max(1, ceil(prompts / batch) // saves_per_epoch), and verl saves every
+        save_freq steps and at the last step.
+        """
+        steps = (full_prompts // prompt_batch_size) * num_epochs
+        save_freq = max(1, math.ceil(full_prompts / prompt_batch_size) // max(1, saves_per_epoch))
+        return steps // save_freq + (1 if steps % save_freq else 0)
+
+
     def estimate_from_file(self, file_path: str, num_epochs: int=1):
         """
         Use a lora_grpo run's training_metrics.jsonl to estimate the time needed for a full run.
         If the run's wall time was recorded (training_metrics.jsonl.timing.json, written by
         estimate), the time outside the steps counts as warmup; otherwise warmup is 0. That
-        file also records the fraction of the data actually sampled (form_data_subset raises
-        the sample to 2 prompt batches), which then replaces the sample_frac given here.
+        file also records the fraction of training steps actually sampled, which then replaces
+        the sample_frac given here, and the full run's size, used to count its checkpoint saves.
 
         Args:
             file_path (str): The path to training_metrics.jsonl.
             num_epochs (int): The number of epochs of the full run
         """
         timing_path = file_path + '.timing.json'
+        timing = {}
         if os.path.exists(timing_path):
             with open(timing_path) as f:
-                recorded_frac = json.load(f).get('sample_frac')
+                timing = json.load(f)
+            recorded_frac = timing.get('sample_frac')
             if recorded_frac is not None:
                 if not math.isclose(recorded_frac, self.sample_frac):
                     warnings.warn(f"Using the sample fraction recorded with the run ({recorded_frac:.4g}) "
@@ -576,20 +637,30 @@ class GRPOTimingEstimatorExperimental(TimingEstimatorExperimental):
                 self.sample_frac = recorded_frac
                 self.remaining_frac = 1.0 - recorded_frac
 
-        warmup_time, final_time, total_steps = self._grpo_metrics_parse(file_path)
+        warmup_time, final_time, total_steps, save_times = self._grpo_metrics_parse(file_path)
+
+        # Checkpoint saves: the sample's are taken out of the step times; the full run's are
+        # added back at the sample's mean save time. Without the full run's size, the sample's
+        # saves stay in the step times (and scale with the steps).
+        extra_time = 0.0
+        if save_times and 'full_prompts' in timing:
+            mean_save = sum(save_times) / len(save_times)
+            saves = self._full_run_saves(timing['full_prompts'], timing['prompt_batch_size'],
+                                         timing.get('saves_per_epoch', 1), num_epochs)
+            extra_time = saves * mean_save
+        else:
+            final_time += sum(save_times)
+
+        if num_epochs == 1:
+            if self.verbose > 0:
+                print("Time estimation for 1 epoch:")
+            return self.time_report(warmup_time, final_time, total_steps, extra_time=extra_time)
 
         if self.verbose > 0:
-            print("Time estimation for 1 epoch:")
-        low_time, high_time = self.time_report(warmup_time, final_time, total_steps)
-
-        if num_epochs > 1:
-            if self.verbose > 0:
-                print("Time estimation for " + str(num_epochs) + " epochs:")
-            # warmup is paid once; the steps repeat every epoch
-            low_time, high_time = self.time_report(warmup_time, warmup_time + (final_time - warmup_time) * num_epochs,
-                                                   total_steps * num_epochs)
-
-        return low_time, high_time
+            print("Time estimation for " + str(num_epochs) + " epochs:")
+        # warmup is paid once; the steps repeat every epoch
+        return self.time_report(warmup_time, warmup_time + (final_time - warmup_time) * num_epochs,
+                                total_steps * num_epochs, num_epochs=num_epochs, extra_time=extra_time)
 
 
     def _grpo_metrics_parse(self, file_path: str):
@@ -599,16 +670,20 @@ class GRPOTimingEstimatorExperimental(TimingEstimatorExperimental):
         Returns:
             warmup_time (float): The time spent outside the steps (0 if the wall time wasn't
                                 recorded), plus the first step's excess over the later steps.
-            final_time (float): The wall time of the sample run.
+            final_time (float): The wall time of the sample run, without checkpoint saves.
             total_steps (int): The number of steps in the sample run.
+            save_times (list[float]): The checkpoint saves' durations (save_checkpoint_s).
         """
-        step_times = {}
+        step_times, save_times = {}, []
         with open(file_path, 'r') as f:
             for line in f:
                 if line.strip():
                     entry = json.loads(line)
                     if entry.get('wall_time_s') is not None:
-                        step_times[entry['step']] = float(entry['wall_time_s'])
+                        save = float(entry.get('save_checkpoint_s') or 0.0)
+                        if save > 0:
+                            save_times.append(save)
+                        step_times[entry['step']] = float(entry['wall_time_s']) - save
         if not step_times:
             raise ValueError(f"No step times (wall_time_s) found in {file_path}")
         steps_time = sum(step_times.values())
@@ -616,7 +691,7 @@ class GRPOTimingEstimatorExperimental(TimingEstimatorExperimental):
         timing_path = file_path + '.timing.json'
         if os.path.exists(timing_path):
             with open(timing_path) as f:
-                final_time = max(json.load(f)['wall_time_s'], steps_time)
+                final_time = max(json.load(f)['wall_time_s'] - sum(save_times), steps_time)
         else:
             final_time = steps_time
         warmup_time = final_time - steps_time
@@ -625,7 +700,7 @@ class GRPOTimingEstimatorExperimental(TimingEstimatorExperimental):
         times = [step_times[step] for step in sorted(step_times)]
         if len(times) > 1:
             warmup_time += max(times[0] - sum(times[1:]) / len(times[1:]), 0.0)
-        return warmup_time, final_time, len(step_times)
+        return warmup_time, final_time, len(step_times), save_times
 
 
 def time_estimate_grpo(model_path: str,
