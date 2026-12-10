@@ -301,6 +301,7 @@ def test_small_samples_grow_to_two_batches(sample_run):
 def test_too_little_data_raises(sample_run):
     with pytest.raises(ValueError, match="at least 2 prompt batches"):
         te.time_estimate_grpo("m", "train.jsonl", prompt_batch_size=300, verbose=0)
+    assert not os.path.exists("grpo_timing_temp_ckpts")  # the directory it created is removed again
 
 
 def test_the_first_steps_excess_is_warmup(tmp_path):
@@ -325,13 +326,13 @@ def test_estimate_from_a_metrics_file(tmp_path):
 
 def test_stale_artifacts_in_ckpt_dir_raise(sample_run):
     """A previous run's checkpoints make verl resume (few or no new steps) and its
-    training_metrics.jsonl is appended to, so the estimate refuses to reuse them."""
+    training_metrics.jsonl is appended to, so the estimate refuses an existing ckpt_dir."""
     import os
 
     te.time_estimate_grpo("m", "train.jsonl", prompt_batch_size=10, sample_frac=0.1, verbose=0,
                           ckpt_dir="reused", clean_up_artifacts=False)
     assert os.path.exists("reused/training_metrics.jsonl")
-    with pytest.raises(ValueError, match="artifacts from a previous run"):
+    with pytest.raises(ValueError, match="already exists"):
         te.time_estimate_grpo("m", "train.jsonl", prompt_batch_size=10, sample_frac=0.1, verbose=0,
                               ckpt_dir="reused", clean_up_artifacts=False)
     assert len(sample_run) == 1  # the second sample run never started
@@ -392,7 +393,7 @@ def test_multi_turn_traces_are_counted_as_per_turn_prompts(sample_run):
 
 
 def test_the_sample_never_overwrites_the_dataset(sample_run):
-    """The sample goes to a file inside ckpt_dir, written only after the stale-artifact check."""
+    """The sample goes to a file inside the new ckpt_dir; an existing ckpt_dir is refused before writing."""
     os.rename("train.jsonl", "temp_data.jsonl")
     original = open("temp_data.jsonl").read()
     te.time_estimate_grpo("m", "temp_data.jsonl", prompt_batch_size=10, sample_frac=0.1, verbose=0,
@@ -401,9 +402,64 @@ def test_the_sample_never_overwrites_the_dataset(sample_run):
 
     os.makedirs("stale")
     open("stale/training_metrics.jsonl", "w").close()
-    with pytest.raises(ValueError, match="artifacts from a previous run"):
+    with pytest.raises(ValueError, match="already exists"):
         te.time_estimate_grpo("m", "temp_data.jsonl", prompt_batch_size=10, verbose=0, ckpt_dir="stale")
     assert not os.path.exists("stale/sample_data.jsonl")
+
+
+def test_two_estimators_cannot_share_a_ckpt_dir(sample_run):
+    """The second estimator would overwrite the first one's sample before either run starts."""
+    first = te.GRPOTimingEstimatorExperimental("m", dataset_dir="train.jsonl", prompt_batch_size=10, sample_frac=0.1,
+                                               ckpt_dir="shared", verbose=0)
+    sample = open(first.sample_path).read()
+    with pytest.raises(ValueError, match="already exists"):
+        te.GRPOTimingEstimatorExperimental("m", dataset_dir="train.jsonl", prompt_batch_size=10, sample_frac=0.2,
+                                           ckpt_dir="shared", verbose=0)
+    assert open(first.sample_path).read() == sample
+
+
+@pytest.mark.parametrize("link", [os.symlink, os.link])
+def test_a_link_to_the_dataset_in_ckpt_dir_is_never_written_through(sample_run, link):
+    original = open("train.jsonl").read()
+    os.makedirs("ckpts")
+    link(os.path.abspath("train.jsonl"), "ckpts/sample_data.jsonl")
+    with pytest.raises(ValueError, match="already exists"):
+        te.time_estimate_grpo("m", "train.jsonl", prompt_batch_size=10, verbose=0, ckpt_dir="ckpts",
+                              clean_up_artifacts=True)
+    assert open("train.jsonl").read() == original and os.path.exists("ckpts/sample_data.jsonl")
+
+
+def test_a_dataset_inside_ckpt_dir_is_not_deleted(sample_run):
+    os.makedirs("ckpts")
+    os.rename("train.jsonl", "ckpts/train.jsonl")
+    with pytest.raises(ValueError, match="already exists"):
+        te.time_estimate_grpo("m", "ckpts/train.jsonl", prompt_batch_size=10, verbose=0, ckpt_dir="ckpts",
+                              clean_up_artifacts=True)
+    assert os.path.exists("ckpts/train.jsonl") and sample_run == []
+
+
+def test_an_empty_record_is_skipped_like_the_backend_does(sample_run):
+    """The backend reads the JSONL with json, and the trace split skips an empty record; pandas
+    made its missing messages NaN, and the split raised a TypeError."""
+    def call(name):
+        return {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": name, "arguments": "{}"}}]}
+    trace = {"messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}, call("a"),
+                          {"role": "tool", "content": "r"}, {"role": "assistant", "content": "done"}]}
+    with open("traces.jsonl", "w") as f:
+        f.write("".join(json.dumps(trace) + "\n" for _ in range(20)) + "{}\n")
+    te.time_estimate_grpo("m", "traces.jsonl", prompt_batch_size=10, sample_frac=0.1, verbose=0,
+                          clean_up_artifacts=False)
+    assert sample_run[0]["n_train"] == 20  # the 20 traces' calls; the empty record is skipped
+
+
+def test_the_sample_keeps_string_values(sample_run):
+    """pandas coerced "007" to 7, so the sample run trained on other data than the full run."""
+    with open("gt.jsonl", "w") as f:
+        f.write("".join(json.dumps({"question": f"q{i}", "ground_truth": "007"}) + "\n" for i in range(40)))
+    te.time_estimate_grpo("m", "gt.jsonl", prompt_batch_size=10, sample_frac=0.5, verbose=0, ckpt_dir="gt_ckpts",
+                          clean_up_artifacts=False)
+    with open("gt_ckpts/sample_data.jsonl") as f:
+        assert {json.loads(line)["ground_truth"] for line in f} == {"007"}
 
 
 @pytest.mark.parametrize("num_epochs, saves", [(1, 1), (3, 3)])

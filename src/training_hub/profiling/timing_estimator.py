@@ -5,6 +5,7 @@ import os
 import shutil
 import pandas as pd
 import math
+import random
 import numpy as np
 from datetime import timedelta
 
@@ -441,9 +442,10 @@ class GRPOTimingEstimatorExperimental(TimingEstimatorExperimental):
                             The sample is a whole number of prompt batches, at least 2, since verl
                             drops the last partial batch and the first step includes warmup.
         ckpt_dir (str): The directory for the sample run (lora_grpo's ckpt_output_dir) and the
-                        sampled data. It will be created if it doesn't exist.
-        clean_up_artifacts (bool): If set to True, delete all files generated during training.
-                                    **This will delete the contents of ckpt_dir!**
+                        sampled data. It must not exist yet: the estimator creates it and owns it,
+                        so keep the dataset outside it.
+        clean_up_artifacts (bool): If set to True, delete ckpt_dir (everything generated during
+                                    training) after the estimate.
         verbose (int): The level of verbosity to print out. Set to 0 for no printing,
                         set to 1 to print out results to console.
         prompt_batch_size (int): Prompts per step
@@ -488,22 +490,24 @@ class GRPOTimingEstimatorExperimental(TimingEstimatorExperimental):
             raise ValueError(f"{', '.join(reserved)} can't be passed to the timing estimator: it sets them for the "
                              "sample run (use ckpt_dir, dataset_dir and num_epochs instead).")
 
-        try: os.mkdir(ckpt_dir)
-        except FileExistsError: pass
-        # A previous run's artifacts would corrupt the estimate: verl resumes from its
-        # checkpoints (resume_mode=auto) and trains few or no steps, and the verl backend
-        # appends to training_metrics.jsonl, so the old run's step times would be read.
-        stale = [name for name in ('checkpoints', 'training_metrics.jsonl')
-                 if os.path.exists(os.path.join(ckpt_dir, name))]
-        if stale:
-            raise ValueError(f"ckpt_dir {ckpt_dir!r} has artifacts from a previous run ({', '.join(stale)}); "
-                             "delete them or pass a new ckpt_dir.")
+        # The estimator owns ckpt_dir, so it must not exist yet. Creating it is atomic, so two
+        # estimators can't share it; it can't hold a previous run's artifacts (verl would resume
+        # from its checkpoints, and the backend appends to training_metrics.jsonl); and it can't
+        # hold the dataset or a link to it, so neither the sample write nor the clean-up (which
+        # deletes ckpt_dir) can touch the dataset.
+        try:
+            os.makedirs(ckpt_dir)
+        except FileExistsError:
+            raise ValueError(f"ckpt_dir {ckpt_dir!r} already exists; the estimator needs a new directory, which it "
+                             "owns (and deletes if clean_up_artifacts=True). Delete it or pass a new ckpt_dir.") from None
 
-        # Sample the data (whole prompt batches, at least 2) into a file this estimator owns
+        # Sample the data (whole prompt batches, at least 2) into a file in ckpt_dir
         self.sample_path = os.path.join(ckpt_dir, self.SAMPLE_FILE)
-        if os.path.abspath(self.sample_path) == os.path.abspath(dataset_dir):
-            raise ValueError(f"dataset_dir {dataset_dir!r} is the estimator's own sample file; move it out of ckpt_dir.")
-        self.form_data_subset(dataset_dir, grpo_kwargs)
+        try:
+            self.form_data_subset(dataset_dir, grpo_kwargs)
+        except BaseException:
+            shutil.rmtree(ckpt_dir)  # created above, holds nothing else
+            raise
 
         self.training_kwargs = {
             'model_path': model_path,
@@ -523,7 +527,7 @@ class GRPOTimingEstimatorExperimental(TimingEstimatorExperimental):
 
     def _clean_artifacts(self):
         """
-        Clean out any files generated during training (the sample file is inside ckpt_dir).
+        Delete ckpt_dir, which the estimator created: the sample and everything the run wrote.
         """
         shutil.rmtree(self.training_kwargs['ckpt_output_dir'])
 
@@ -546,8 +550,11 @@ class GRPOTimingEstimatorExperimental(TimingEstimatorExperimental):
         Sample sample_frac of the prompts the full run would use (the first n_train), as a whole
         number of prompt batches (at least 2), and record the fraction of training steps sampled.
         Multi-turn tool-call traces are first split into per-turn prompts, as the backend does.
+        The JSONL is read and written with json, as lora_grpo's _load_local_dataset reads it
+        (pandas would fill missing keys with NaN and coerce values such as "007" to 7).
         """
-        records = pd.read_json(path_or_buf=dataset_dir, lines=True).to_dict(orient='records')
+        with open(dataset_dir) as f:
+            records = [json.loads(line) for line in f if line.strip()]
         if self._decomposes_traces(records, grpo_kwargs or {}):
             from training_hub.algorithms.lora_grpo import _decompose_multiturn_traces
             records = _decompose_multiturn_traces(records)
@@ -561,12 +568,13 @@ class GRPOTimingEstimatorExperimental(TimingEstimatorExperimental):
             warnings.warn(f"sample_frac={self.sample_frac} gives fewer than 2 prompt batches; sampling "
                           f"{sample_batches} of {full_batches} batches.")
         num = sample_batches * self.prompt_batch_size
-        sampled = pd.DataFrame(records[:full]).sample(n=num, axis=0)
+        sampled = random.sample(records[:full], num)
         self.num_samples = num
         self.full_prompts = full
         self.sample_frac = sample_batches / full_batches
         self.remaining_frac = 1.0 - self.sample_frac
-        sampled.to_json(path_or_buf=self.sample_path, lines=True, orient='records')
+        with open(self.sample_path, 'x') as f:  # 'x': never write through an existing file or link
+            f.writelines(json.dumps(record) + '\n' for record in sampled)
 
 
     def estimate(self, num_epochs: int=1):
