@@ -1186,6 +1186,8 @@ class VeRLLoRAGRPOBackend(Backend):
                         "response_length_mean": raw.get("response_length/mean"),
                         "prompt_length_mean": raw.get("prompt_length/mean"),
                         "wall_time_s": raw.get("timing_s/step"),
+                        # part of timing_s/step; the timing estimator separates it
+                        "save_checkpoint_s": raw.get("timing_s/save_checkpoint"),
                     }
                     entry = {k: v for k, v in entry.items() if v is not None}
                     reward_history.append(entry.get("mean_reward", 0))
@@ -1236,6 +1238,8 @@ class VeRLLoRAGRPOBackend(Backend):
                         "response_length_mean": raw.get("response_length/mean"),
                         "prompt_length_mean": raw.get("prompt_length/mean"),
                         "wall_time_s": raw.get("timing_s/step"),
+                        # part of timing_s/step; the timing estimator separates it
+                        "save_checkpoint_s": raw.get("timing_s/save_checkpoint"),
                     }
                     entry = {k: v for k, v in entry.items() if v is not None}
                     reward_history.append(entry.get("mean_reward", 0))
