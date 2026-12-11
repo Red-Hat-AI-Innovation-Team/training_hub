@@ -43,6 +43,7 @@ Example (custom multi-turn rollout):
 """
 
 import asyncio
+import glob
 import inspect
 import json
 import logging
@@ -926,6 +927,16 @@ class ARTLoRAGRPOBackend(Backend):
         if os.path.exists(error_path):
             os.remove(error_path)
 
+        # Fail fast (before the training subprocess) if ART has no way to
+        # obtain its vLLM runtime.  ART's default path installs the runtime
+        # on demand with uv, but training images ship without uv (its TLS
+        # stack is not FIPS-validated, RHAI-19880), so one of the
+        # pre-provisioned alternatives must be available: ART_VLLM_RUNTIME_BIN
+        # (an explicit runtime server command), an ART source-style runtime
+        # env (ART_VLLM_RUNTIME_PROJECT_ROOT), or a previously managed
+        # runtime cache.  See docs/algorithms/lora_grpo.md.
+        self._check_vllm_runtime_available(algorithm_params)
+
         ctx = mp.get_context("spawn")
         proc = ctx.Process(
             target=self._subprocess_entry,
@@ -958,8 +969,81 @@ class ARTLoRAGRPOBackend(Backend):
             return json.load(f)
 
     @staticmethod
+    def _check_vllm_runtime_available(algorithm_params: Dict[str, Any]) -> None:
+        """Verify ART can launch its vLLM runtime without uv.
+
+        ART resolves its runtime server via (in order): the
+        ART_VLLM_RUNTIME_BIN env var, a source-style runtime venv under
+        ART_VLLM_RUNTIME_PROJECT_ROOT, a previously installed managed
+        runtime cache, or an on-demand uv install.  When none of the first
+        three exist and uv is not on PATH (as in FIPS training images,
+        RHAI-19880), training would only fail deep inside the subprocess —
+        so raise here with an actionable message instead.
+        """
+        import shutil
+
+        runtime_bin = (
+            algorithm_params.get("art_vllm_runtime_bin")
+            or os.environ.get("ART_VLLM_RUNTIME_BIN")
+        )
+        if runtime_bin:
+            return
+
+        project_root = os.environ.get("ART_VLLM_RUNTIME_PROJECT_ROOT")
+        if project_root:
+            if os.path.isfile(
+                os.path.join(
+                    os.path.expanduser(project_root),
+                    ".venv",
+                    "bin",
+                    "art-vllm-runtime-server",
+                )
+            ):
+                return
+            logger.warning(
+                "ART_VLLM_RUNTIME_PROJECT_ROOT is set but %s/.venv/bin/"
+                "art-vllm-runtime-server does not exist",
+                project_root,
+            )
+
+        cache_root = os.environ.get("ART_VLLM_RUNTIME_CACHE_DIR")
+        if not cache_root:
+            cache_root = os.path.join(
+                os.path.expanduser("~"), ".cache", "art", "vllm_runtime"
+            )
+        for entry in sorted(glob.glob(
+            os.path.join(cache_root, "*", ".venv", "bin",
+                         "art-vllm-runtime-server")
+        )):
+            if os.path.isfile(entry):
+                return  # managed runtime already installed on this machine
+
+        if shutil.which("uv"):
+            return  # ART can install its managed runtime on demand
+
+        raise RuntimeError(
+            "The ART backend needs a vLLM runtime but this environment "
+            "provides none and 'uv' is not installed (training images ship "
+            "without uv: its TLS stack is not FIPS-validated, RHAI-19880). "
+            "Pre-provision the runtime and point ART at it, e.g. pass "
+            "art_vllm_runtime_bin='/opt/art-vllm-runtime/.venv/bin/"
+            "art-vllm-runtime-server' (or set ART_VLLM_RUNTIME_BIN) to use "
+            "a runtime venv built at image build time from the lock bundled "
+            "in art/_vllm_runtime/. See docs/algorithms/lora_grpo.md."
+        )
+
+    @staticmethod
     def _subprocess_entry(algorithm_params, results_path, error_path):
         """Subprocess entry point for training."""
+        # The ART backend spawns the vLLM runtime server itself; when a
+        # pre-provisioned runtime is used (uv-free images, RHAI-19880) the
+        # binary/prefix must be exported before 'art' is imported below.
+        runtime_bin = (
+            algorithm_params.get("art_vllm_runtime_bin")
+            or os.environ.get("ART_VLLM_RUNTIME_BIN")
+        )
+        if runtime_bin:
+            os.environ["ART_VLLM_RUNTIME_BIN"] = runtime_bin
         # Note: VLLM_USE_V1=0 was previously set here to force the legacy V0
         # engine, but that env var was removed in vLLM ~0.12.  vLLM 0.15+
         # (shipped with openpipe-art 0.5.17) only has the V1 engine.  Instead,
@@ -1618,6 +1702,8 @@ class LoRAGRPOAlgorithm(Algorithm):
         art_model_name: Optional[str] = None,
         art_project: Optional[str] = None,
         art_path: Optional[str] = None,
+        # ART vLLM runtime (uv-free images)
+        art_vllm_runtime_bin: Optional[str] = None,
         # Callbacks
         iteration_callback: Optional[Callable] = None,
         # Logging / experiment tracking
@@ -1685,6 +1771,11 @@ class LoRAGRPOAlgorithm(Algorithm):
                 art_model_name: Model name for ART registration.
                 art_project: ART project name.
                 art_path: Path for ART local backend storage.
+                art_vllm_runtime_bin: ART vLLM runtime server binary (or
+                    command prefix) exported as ART_VLLM_RUNTIME_BIN in the
+                    training subprocess. Use this in images that ship without
+                    uv — ART then spawns the pre-provisioned runtime instead
+                    of installing its managed vLLM runtime on demand.
 
             Callbacks:
                 iteration_callback: Called after each iteration with (iteration, results_dict).
@@ -1734,6 +1825,7 @@ class LoRAGRPOAlgorithm(Algorithm):
             "art_model_name": art_model_name,
             "art_project": art_project,
             "art_path": art_path,
+            "art_vllm_runtime_bin": art_vllm_runtime_bin,
             "iteration_callback": iteration_callback,
             "wandb_project": wandb_project,
             "wandb_entity": wandb_entity,
@@ -1793,6 +1885,7 @@ class LoRAGRPOAlgorithm(Algorithm):
             "art_model_name": str,
             "art_project": str,
             "art_path": str,
+            "art_vllm_runtime_bin": str,
             # Callbacks
             "iteration_callback": Callable,
             # Logging / experiment tracking
@@ -1853,6 +1946,8 @@ def lora_grpo(
     tensor_parallel_size: int = 1,
     # Algorithm variant
     use_dr_grpo: bool = True,
+    # ART vLLM runtime (uv-free images); ART backend only
+    art_vllm_runtime_bin: Optional[str] = None,
     # Backend selection
     backend: str = "verl",
     # Callbacks
@@ -1916,6 +2011,14 @@ def lora_grpo(
             Only supported with verl backend. Falls back to standard GRPO on ART.
         backend: Backend to use (default: 'verl'). Options: 'verl' (multi-GPU,
             FSDP, Dr. GRPO support) or 'art' (single-GPU, Unsloth).
+        art_vllm_runtime_bin: (ART backend only) path to — or command prefix
+            for — a pre-provisioned ART vLLM runtime server, exported as
+            ART_VLLM_RUNTIME_BIN in the training subprocess. Required in
+            images without uv, where ART cannot install its managed vLLM
+            runtime on demand (RHAI-19880). Falls back to the
+            ART_VLLM_RUNTIME_BIN env var if not set. The runtime env must
+            itself be pre-built, e.g. at image build time from the lock
+            ART bundles in art/_vllm_runtime/ (see docs/algorithms/lora_grpo.md).
         iteration_callback: Callback after each iteration: (iteration_num, results_dict).
 
         wandb_project: Weights & Biases project name.
@@ -2015,6 +2118,7 @@ def lora_grpo(
         tensor_parallel_size=tensor_parallel_size,
         use_dr_grpo=use_dr_grpo,
         iteration_callback=iteration_callback,
+        art_vllm_runtime_bin=art_vllm_runtime_bin,
         wandb_project=wandb_project,
         wandb_entity=wandb_entity,
         wandb_run_name=wandb_run_name,

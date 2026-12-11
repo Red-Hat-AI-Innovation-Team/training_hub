@@ -39,6 +39,8 @@ def lora_grpo(
     tensor_parallel_size: int = 1,
     # Backend
     backend: str = "art",
+    # ART vLLM runtime (uv-free images)
+    art_vllm_runtime_bin: Optional[str] = None,
     # Experiment tracking
     wandb_project: Optional[str] = None,
     wandb_entity: Optional[str] = None,
@@ -125,6 +127,7 @@ result = lora_grpo(
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `backend` | `str` | `"art"` | Backend to use: `"art"` (single-GPU) or `"verl"` (multi-GPU) |
+| `art_vllm_runtime_bin` | `str` | `None` | (ART backend) Exported as `ART_VLLM_RUNTIME_BIN` in the training process. Use a pre-provisioned ART vLLM runtime in images without uv (RHAI-19880). |
 
 ### Experiment Tracking
 
