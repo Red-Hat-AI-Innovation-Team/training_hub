@@ -112,6 +112,60 @@ result = lora_grpo(
 
 ART uses co-located vLLM + Unsloth GRPO on the same GPU with time-sharing: vLLM generates rollouts, then sleeps while Unsloth trains the LoRA adapter using its optimized GRPO implementation, then wakes for the next rollout.
 
+#### Running in images without uv (FIPS)
+
+By default, ART installs its managed vLLM runtime on demand with **uv**. Training
+images ship without uv (its TLS stack, rustls/aws-lc-rs, is not FIPS-validated —
+RHAI-19880), so in those images the runtime must be **pre-provisioned** and ART
+pointed at it:
+
+```python
+result = lora_grpo(
+    ...,
+    backend="art",
+    art_vllm_runtime_bin="/opt/art-vllm-runtime/.venv/bin/art-vllm-runtime-server",
+)
+```
+
+`art_vllm_runtime_bin` is exported as `ART_VLLM_RUNTIME_BIN` in the training
+process (setting the env var yourself works too). ART spawns that binary as the
+inference server instead of installing the managed runtime, so uv is never
+invoked.
+
+Pre-provision the runtime once at **image build time** with plain `pip`:
+
+1. ART bundles everything needed in `art/_vllm_runtime/`: a wheel
+   (`art_vllm_runtime-*.whl`), a `pyproject.toml`, and a `uv.lock` describing the
+   exact environment ART validated (a pinned vLLM wheel from
+   `wheels.vllm.ai`, matching torch, transformers, flashinfer, and friends).
+2. That lock uses uv `override-dependencies`, which pip's resolver cannot
+   reproduce — but the pins are exact, so install them with `--no-deps`:
+
+```bash
+# venv in the layout ART expects: <root>/.venv/bin/art-vllm-runtime-server
+python3.12 -m venv /opt/art-vllm-runtime/.venv
+pip=/opt/art-vllm-runtime/.venv/bin/pip
+# name==version (and name @ <url>) lines exported from art/_vllm_runtime/uv.lock
+$pip install --no-deps -r art-vllm-runtime-pins.txt
+$pip install --no-deps /path/to/site-packages/art/_vllm_runtime/art_vllm_runtime-*.whl
+```
+
+Alternatively, set `ART_VLLM_RUNTIME_PROJECT_ROOT=<root>` to a directory
+containing that venv (both routes also work for merged-rollout-weights mode,
+which discovers NCCL from the runtime env).
+
+The `<root>/.venv/bin/art-vllm-runtime-server` layout matters: ART uses it to
+locate the runtime venv, and the runtime carries **its own pinned vLLM** —
+do not point `art_vllm_runtime_bin` at the vLLM installed in the training
+environment. The runtime's patches target the vLLM version pinned in its lock;
+other vLLM versions (e.g. a newer channel build) are not supported by the
+bundled runtime and will fail at import.
+
+If none of `art_vllm_runtime_bin`/`ART_VLLM_RUNTIME_BIN`,
+`ART_VLLM_RUNTIME_PROJECT_ROOT`, or a previously installed managed runtime is
+available **and** uv is not on `PATH`, `lora_grpo(..., backend="art")` fails
+fast with an actionable message before the training subprocess starts.
+
 ### verl Backend (Multi GPU)
 
 Best for scaling to larger models and production training across multiple GPUs.
