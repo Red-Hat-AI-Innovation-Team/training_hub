@@ -10,6 +10,7 @@ import numpy as np
 from datetime import timedelta
 
 from training_hub import sft, osft, lora_sft
+from training_hub.profiling.memory_estimator import GRPOEstimator
 
 """
 Code assisted by Cursor/Claude4
@@ -533,31 +534,38 @@ class GRPOTimingEstimatorExperimental(TimingEstimatorExperimental):
 
 
     @staticmethod
-    def _decomposes_traces(records: list[dict], grpo_kwargs: dict) -> bool:
+    def _backend_prompts(records: list[dict], grpo_kwargs: dict) -> list[dict]:
         """
-        Whether lora_grpo's verl backend splits these records into one prompt per tool call
-        (tool-call mode, local multi-turn traces) before applying n_train.
+        The prompts lora_grpo's verl backend trains on, before it applies n_train. In tool-call
+        mode, a local file is read by _load_local_dataset: single-turn records (detected from
+        the first record) are filtered to those with every required field, and multi-turn
+        traces are split into one prompt per tool call. Other modes (custom reward_fn, math)
+        use the records as they are.
         """
         reward_type = grpo_kwargs.get('reward_type', 'tool_call')
         if grpo_kwargs.get('reward_fn') is not None or reward_type != 'tool_call' or not records:
-            return False
+            return records
         single_turn_fields = {"question", "tools", "target_tool_name", "target_arguments"}
-        return "messages" in records[0] and not single_turn_fields.issubset(records[0].keys())
+        if single_turn_fields.issubset(records[0].keys()):
+            return [r for r in records if single_turn_fields.issubset(r.keys())]
+        if "messages" in records[0]:
+            from training_hub.algorithms.lora_grpo import _decompose_multiturn_traces
+            return _decompose_multiturn_traces(records)
+        return records
 
 
     def form_data_subset(self, dataset_dir: str, grpo_kwargs: dict | None=None):
         """
         Sample sample_frac of the prompts the full run would use (the first n_train), as a whole
         number of prompt batches (at least 2), and record the fraction of training steps sampled.
-        Multi-turn tool-call traces are first split into per-turn prompts, as the backend does.
+        In tool-call mode, the records are first filtered or split into per-turn prompts, as the
+        backend does (see _backend_prompts).
         The JSONL is read and written with json, as lora_grpo's _load_local_dataset reads it
         (pandas would fill missing keys with NaN and coerce values such as "007" to 7).
         """
         with open(dataset_dir) as f:
             records = [json.loads(line) for line in f if line.strip()]
-        if self._decomposes_traces(records, grpo_kwargs or {}):
-            from training_hub.algorithms.lora_grpo import _decompose_multiturn_traces
-            records = _decompose_multiturn_traces(records)
+        records = self._backend_prompts(records, grpo_kwargs or {})
         full = min(len(records), self.n_train)
         full_batches = full // self.prompt_batch_size  # verl drops the last partial batch
         if full_batches < 2:
@@ -591,19 +599,24 @@ class GRPOTimingEstimatorExperimental(TimingEstimatorExperimental):
         """
         from training_hub import lora_grpo
 
-        start = time.time()
-        _ = lora_grpo(**self.training_kwargs)
-        wall_time = time.time() - start
+        # Clean up even if the run or the estimate raises (e.g. the backend rejects the batch
+        # divisibility), so a corrected retry can reuse ckpt_dir
+        try:
+            start = time.time()
+            _ = lora_grpo(**self.training_kwargs)
+            wall_time = time.time() - start
 
-        # Record the sample run's wall time and shape next to its metrics, for estimate_from_file
-        metrics_path = os.path.join(self.training_kwargs['ckpt_output_dir'], 'training_metrics.jsonl')
-        with open(metrics_path + '.timing.json', 'w') as f:
-            json.dump({'wall_time_s': wall_time, 'sample_frac': self.sample_frac, 'full_prompts': self.full_prompts,
-                       'prompt_batch_size': self.prompt_batch_size, 'saves_per_epoch': self.saves_per_epoch}, f)
+            # Record the sample run's wall time and shape next to its metrics, for estimate_from_file
+            metrics_path = os.path.join(self.training_kwargs['ckpt_output_dir'], 'training_metrics.jsonl')
+            with open(metrics_path + '.timing.json', 'w') as f:
+                json.dump({'wall_time_s': wall_time, 'sample_frac': self.sample_frac,
+                           'full_prompts': self.full_prompts, 'prompt_batch_size': self.prompt_batch_size,
+                           'saves_per_epoch': self.saves_per_epoch}, f)
 
-        low_time, high_time = self.estimate_from_file(metrics_path, num_epochs)
-
-        if self.clean_up_artifacts: self._clean_artifacts()
+            low_time, high_time = self.estimate_from_file(metrics_path, num_epochs)
+        finally:
+            if self.clean_up_artifacts:
+                self._clean_artifacts()
 
         return low_time, high_time
 
@@ -764,3 +777,137 @@ def time_estimate_grpo_from_file(file_path: str, sample_frac: float=0.05, num_ep
     low_time, high_time = estimator.estimate_from_file(file_path=file_path, num_epochs=num_epochs)
 
     return low_time, high_time
+
+
+# --- Deprecated: lora_grpo / grpo (verl backend) GPU-hours formula ------------------------------------------
+# Fitted on 5 verl 0.9.1 runs of Qwen/Qwen3-4B on 1 x H100 80GB (lora_r 16-128,
+# prompt_batch_size=100, group_size=8, max_tokens=512, mean prompt 2536 tokens): s/step and
+# GPU-hours within -13% to +21%. Two runs with identical settings except the learning rate
+# differ by 38%, so that's the noise floor of the data.
+
+# GPU-seconds per token (prompt + response, padding excluded, as verl's perf/throughput counts
+# them) for each model parameter and for each LoRA parameter (lora_weight_size x lora_r).
+# Least-squares fit of s/step / tokens per step over the 5 Qwen3-4B runs. The LoRA term is
+# what makes r=128 1.4x slower per token than r=16, although its FLOPs are tiny.
+GRPO_SECONDS_PER_TOKEN_PER_PARAM: float = 1.449e-13
+GRPO_SECONDS_PER_TOKEN_PER_LORA_PARAM: float = 1.147e-12
+
+# Spread of measured / predicted step time over the 5 runs (0.87-1.21), widened slightly.
+GRPO_TIME_LOW_MULTIPLIER: float = 0.85
+GRPO_TIME_HIGH_MULTIPLIER: float = 1.25
+
+# Mean response length as a share of max_tokens when it isn't given: 211-295 of 512 tokens
+# in the 5 runs (responses get shorter as training goes on).
+DEFAULT_RESPONSE_SHARE: float = 0.5
+
+
+def estimate_grpo_cost(
+        model_path: str,
+        mean_prompt_tokens: float,
+        mean_response_tokens: float | None = None,
+        max_tokens: int = 512,
+        num_steps: int | None = None,
+        num_prompts: int | None = None,
+        num_iterations: int = 15,
+        prompt_batch_size: int = 100,
+        group_size: int = 8,
+        n_gpus: int = 1,
+        lora_r: int | None = 16,
+        gpu_hour_price: float | None = None,
+        verbose: int = 1,
+        trust_remote_code: bool = False,
+    ) -> dict:
+    """
+    Estimate the GPU time (and optionally the price) of a lora_grpo / grpo run on verl.
+
+    GPU-seconds per step = tokens per step x (GRPO_SECONDS_PER_TOKEN_PER_PARAM x params +
+    GRPO_SECONDS_PER_TOKEN_PER_LORA_PARAM x LoRA params), where tokens per step =
+    prompt_batch_size x group_size x (mean prompt + mean response tokens). Fitted on Qwen3-4B
+    on 1 x H100 (see the constants above). The time is assumed to scale with the model size
+    and to divide evenly across GPUs; neither has been measured yet.
+
+    Args:
+        model_path (str): HuggingFace model path
+        mean_prompt_tokens (float): Mean prompt length in tokens (chat template included)
+        mean_response_tokens (float | None): Mean response length. None means
+                        DEFAULT_RESPONSE_SHARE x max_tokens.
+        max_tokens (int): lora_grpo's max_tokens (max response length)
+        num_steps (int | None): Training steps. If None, it is worked out from num_prompts.
+        num_prompts (int | None): Prompts left after verl's length filter. verl drops the last
+                        partial batch, so steps = num_iterations x (num_prompts // prompt_batch_size).
+        num_iterations (int): Epochs (lora_grpo's num_iterations)
+        prompt_batch_size (int): Prompts per step
+        group_size (int): Rollouts per prompt
+        n_gpus (int): GPUs used
+        lora_r (int | None): LoRA rank, 0 or None for full GRPO
+        gpu_hour_price (float | None): Price of one GPU-hour, to also return the cost
+        verbose (int): 0 for no printing, 1 to print a summary
+        trust_remote_code (bool): Whether to allow custom model code from the Hub
+
+    Returns:
+        dict: num_steps, rollouts, tokens_per_step, seconds_per_step, tokens_per_second_per_gpu,
+              gpu_hours and wall_hours (each low / expected / high), and cost if gpu_hour_price is set
+
+    .. deprecated::
+        Use time_estimate_grpo, which measures a sample run instead of a fitted formula. On 31
+        validation runs this formula's s/step error was 25% on average (-95% to +83%).
+    """
+    warnings.warn(
+        "estimate_grpo_cost is deprecated and will be removed in a future release; use time_estimate_grpo, "
+        "which measures a sample run instead of a fitted formula.",
+        DeprecationWarning, stacklevel=2,
+    )
+    if num_steps is None:
+        if num_prompts is None:
+            raise ValueError("Either num_steps or num_prompts must be provided")
+        if num_iterations <= 0:
+            raise ValueError(f"num_iterations must be positive, got {num_iterations}")
+        if num_prompts < prompt_batch_size:
+            raise ValueError(f"The run has no steps: num_prompts ({num_prompts}) must be at least "
+                             f"prompt_batch_size ({prompt_batch_size})")
+        num_steps = num_iterations * (num_prompts // prompt_batch_size)
+    elif num_steps <= 0:
+        raise ValueError(f"num_steps must be positive, got {num_steps}")
+    if lora_r is None:
+        lora_r = 0  # as in the verl backend, None means full GRPO
+    if mean_response_tokens is None:
+        mean_response_tokens = DEFAULT_RESPONSE_SHARE * max_tokens
+    if not lora_r:
+        warnings.warn("Full GRPO (lora_r=0) time is extrapolated from LoRA runs; no full GRPO run has been measured.",
+                      stacklevel=2)
+
+    sizes = GRPOEstimator(num_gpus=n_gpus, model_path=model_path, max_seq_len=1, lora_r=lora_r,
+                          verbose=0, trust_remote_code=trust_remote_code)
+    seconds_per_token = (GRPO_SECONDS_PER_TOKEN_PER_PARAM * sizes.num_params
+                         + GRPO_SECONDS_PER_TOKEN_PER_LORA_PARAM * sizes.lora_params)
+    rollouts_per_step = prompt_batch_size * group_size
+    tokens_per_step = rollouts_per_step * (mean_prompt_tokens + mean_response_tokens)
+    gpu_seconds = tokens_per_step * seconds_per_token
+    bands = (GRPO_TIME_LOW_MULTIPLIER, 1.0, GRPO_TIME_HIGH_MULTIPLIER)
+
+    def triple(value: float) -> tuple[float, float, float]:
+        return tuple(value * band for band in bands)
+
+    seconds_per_step = triple(gpu_seconds / n_gpus)
+    gpu_hours = triple(gpu_seconds * num_steps / 3600)
+    result = {
+        "num_steps": num_steps,
+        "rollouts": num_steps * rollouts_per_step,
+        "tokens_per_step": tokens_per_step,
+        "seconds_per_step": seconds_per_step,
+        # Low throughput goes with the high time band, so the bands are reversed here
+        "tokens_per_second_per_gpu": tuple(1 / (seconds_per_token * band) for band in reversed(bands)),
+        "gpu_hours": gpu_hours,
+        "wall_hours": tuple(hours / n_gpus for hours in gpu_hours),
+    }
+    if gpu_hour_price is not None:
+        result["cost"] = tuple(hours * gpu_hour_price for hours in gpu_hours)
+
+    if verbose > 0:
+        low, mid, high = gpu_hours
+        print(f"{model_path}: {num_steps} steps x {rollouts_per_step} rollouts, "
+              f"~{mid:.1f} GPU-hours ({low:.1f} - {high:.1f}) on {n_gpus} GPU(s), "
+              f"~{seconds_per_step[1]:.0f} s/step")
+        if gpu_hour_price is not None:
+            print(f"Cost: ~{result['cost'][1]:.2f} ({result['cost'][0]:.2f} - {result['cost'][2]:.2f})")
+    return result

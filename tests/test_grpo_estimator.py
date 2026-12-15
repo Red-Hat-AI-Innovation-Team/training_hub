@@ -94,15 +94,79 @@ def test_full_grpo_trains_every_weight(configs):
     assert est._calc_gradients() + est._calc_optimizer() == est.num_params * 12
 
 
-@pytest.mark.parametrize("lora_r", [8, 0])
-@pytest.mark.parametrize("num_gpus", [1, 2])
+@pytest.fixture
+def no_bucket(monkeypatch):
+    """The tiny test model is far smaller than verl's 3 GiB transfer bucket, which would hide the copies."""
+    monkeypatch.setattr(me, "VERL_WEIGHT_BUCKET_BYTES", 0)
+
+
+@pytest.mark.parametrize("num_gpus, copies", [(1, 1), (2, 2), (4, 2)])
 @pytest.mark.parametrize("load_format", ["dummy", "safetensors"])
-def test_weight_sync_holds_a_full_fp32_copy(configs, lora_r, num_gpus, load_format):
-    """verl's FSDP1 sync (summon_full_params for LoRA, state_dict() for full GRPO) materializes
-    the whole model in fp32 on every sync, whatever the load_format and GPU count."""
-    est = grpo(lora_r=lora_r, num_gpus=num_gpus, load_format=load_format)
+def test_lora_weight_sync_holds_full_fp32_copies(configs, no_bucket, num_gpus, copies, load_format):
+    """collect_lora_params wraps the whole model in FSDP1's summon_full_params, which materializes
+    it in fp32 on every sync, whatever the load_format. On more than one GPU it also moves the
+    model to the CPU and back inside the summon, so a second full fp32 copy coexists with the
+    gathered one (measured 2.04x / 1.86x on 2-8 GPUs)."""
+    est = grpo(num_gpus=num_gpus, load_format=load_format)
     vllm_weights = est.num_params * 2
-    assert est._calc_additional("weight sync") == vllm_weights + est.num_params * 4 + me.VERL_RUNTIME_OVERHEAD_BYTES
+    assert est._calc_additional("weight sync") == (vllm_weights + copies * est.num_params * 4
+                                                   + me.VERL_RUNTIME_OVERHEAD_BYTES)
+
+
+def test_lora_weight_sync_is_at_least_the_transfer_bucket(configs):
+    """LoRA tensors go to the CPU before they are sent, so the bucket follows the copies: the sync
+    needs the larger of the two. The tiny test model's copies are smaller than the bucket."""
+    est = grpo(num_gpus=2)
+    assert est.num_params * 4 * 2 < me.VERL_WEIGHT_BUCKET_BYTES
+    assert est._calc_additional("weight sync") == (est.num_params * 2 + me.VERL_WEIGHT_BUCKET_BYTES
+                                                   + me.VERL_RUNTIME_OVERHEAD_BYTES)
+
+
+@pytest.mark.parametrize("num_gpus", [1, 2, 4])
+@pytest.mark.parametrize("load_format", ["dummy", "safetensors"])
+def test_full_grpo_sync_streams_sharded_copies_through_the_bucket(configs, num_gpus, load_format):
+    """FSDP1 state_dict() makes a sharded fp32 copy of every entry (tied embeddings are listed
+    twice); each entry is then gathered in full (more than one GPU) and copied into the transfer
+    bucket, which is held for the whole sync. Measured on Llama-3.2-1B, 2 GPUs: 2.79 + 0.99 + 3.00 GiB."""
+    est = grpo(lora_r=0, num_gpus=num_gpus, load_format=load_format)
+    embed = VOCAB * HIDDEN
+    copies = (est.num_params + embed) * 4 / num_gpus  # the test config ties its embeddings
+    gathered = embed * 4 if num_gpus > 1 else 0
+    assert est._calc_additional("weight sync") == (est.num_params * 2 + copies + gathered
+                                                   + me.VERL_WEIGHT_BUCKET_BYTES + me.VERL_RUNTIME_OVERHEAD_BYTES)
+
+
+def test_layered_summon_falls_back_to_a_sharded_state_dict(configs, no_bucket):
+    """verl's LoRA wrap policy makes every lora_A / lora_B Linear its own FSDP unit, so
+    layered_summon_lora_params finds no "lora_" parameters and falls back to
+    get_peft_model_state_dict on the whole model: a sharded fp32 copy of every state_dict entry.
+    Measured on Mistral-7B, 2 GPUs: 13.4 GiB. Still well below the 2 full copies of the plain sync."""
+    est = grpo(num_gpus=2, load_format="safetensors", layered_summon=True)
+    copies = (est.num_params + VOCAB * HIDDEN) * 4 / 2
+    assert est._calc_additional("weight sync") == est.num_params * 2 + copies + me.VERL_RUNTIME_OVERHEAD_BYTES
+    assert est._calc_additional("weight sync") < grpo(num_gpus=2, load_format="safetensors")._calc_additional("weight sync")
+
+
+@pytest.mark.parametrize("lora_r, num_gpus", [(8, 1), (0, 2)])
+def test_layered_summon_changes_nothing_outside_multi_gpu_lora(configs, lora_r, num_gpus):
+    """1 GPU has a single FSDP unit, and full GRPO doesn't go through collect_lora_params."""
+    plain = grpo(lora_r=lora_r, num_gpus=num_gpus, load_format="safetensors")
+    layered = grpo(lora_r=lora_r, num_gpus=num_gpus, load_format="safetensors", layered_summon=True)
+    assert layered._calc_additional("weight sync") == plain._calc_additional("weight sync")
+
+
+def test_layered_summon_needs_preloaded_weights(configs):
+    """verl's collect_lora_params raises if layered_summon is used with load_format=dummy."""
+    with pytest.raises(ValueError, match="safetensors"):
+        grpo(num_gpus=2, layered_summon=True)
+    grpo(lora_r=0, num_gpus=2, layered_summon=True)  # full GRPO ignores it
+
+
+def test_estimate_passes_layered_summon(configs):
+    kwargs = {"training_method": "lora_grpo", "num_gpus": 2, "gpu_memory": GPU, "model_path": "dense",
+              "max_seq_len": 1000, "lora_r": 8, "load_format": "safetensors", "verbose": 0}
+    assert (me.estimate(**kwargs, layered_summon=True)
+            == grpo(num_gpus=2, load_format="safetensors", layered_summon=True).estimate())
 
 
 def test_optimizer_step_adds_an_fp32_copy_of_the_trained_params(configs):
@@ -115,7 +179,7 @@ def test_optimizer_step_adds_an_fp32_copy_of_the_trained_params(configs):
         assert additional == est.num_trainable_params * 4 / 2 + me.VERL_RUNTIME_OVERHEAD_BYTES
 
 
-def test_actor_peaks_match_the_measured_bytes_per_param(configs):
+def test_actor_peaks_match_the_measured_bytes_per_param(configs, no_bucket):
     """Measured on 1 GPU: the actor (excluding vLLM and the runtime overhead) peaks at
     8 bytes/param for LoRA (weight sync) and 20 for full GRPO (optimizer step)."""
     lora, full = grpo(lora_r=8), grpo(lora_r=0)
@@ -148,7 +212,7 @@ def vlm_config(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("lora_r", [8, 0])
-def test_image_text_models_put_the_vision_tower_on_the_actor(vlm_config, lora_r):
+def test_image_text_models_put_the_vision_tower_on_the_actor(vlm_config, no_bucket, lora_r):
     """verl loads image-text configs with AutoModelForImageTextToText, so the actor holds (and
     full GRPO trains) the vision tower and all-linear LoRA adapts it; vLLM runs text-only.
     Measured on Qwen3.5-2B: 8.42 GiB actor weights = 4 bytes x (2.213B + text and vision LoRA)."""
@@ -164,7 +228,9 @@ def test_image_text_models_put_the_vision_tower_on_the_actor(vlm_config, lora_r)
     assert est.actor_params == full.num_parameters() > est.num_params  # num_params: text model only
     assert est._calc_model_params() == (est.actor_params + est.lora_params) * 4
     sync = est._calc_additional("weight sync") - me.VERL_RUNTIME_OVERHEAD_BYTES
-    assert sync == est.num_params * 2 + est.actor_params * 4  # vLLM's text weights + the actor's fp32 copy
+    # vLLM's text weights + the actor's fp32 copy (full GRPO's state_dict lists the tied embedding twice)
+    tied_embed = 0 if lora_r else VOCAB * 64
+    assert sync == est.num_params * 2 + (est.actor_params + tied_embed) * 4
     if lora_r:
         text_dims = est._cached_or_computed("lora_weight_size", est._calc_lora_weight_size)
         assert est.lora_params == (text_dims + vision_dims) * lora_r
@@ -226,6 +292,73 @@ def test_invalid_settings_raise(configs):
         grpo(max_seq_len=None)
     with pytest.raises(ValueError):
         grpo(lora_r=-1)
+
+
+# --- Deprecated GPU-hours formula -------------------------------------------------------------------------
+
+def cost(**kwargs) -> dict:
+    kwargs = {"model_path": "dense", "mean_prompt_tokens": 2536, "mean_response_tokens": 295,
+              "num_prompts": 992, "num_iterations": 3, "lora_r": 16, "verbose": 0, **kwargs}
+    with pytest.warns(DeprecationWarning, match="time_estimate_grpo"):
+        return te.estimate_grpo_cost(**kwargs)
+
+
+def test_steps_drop_the_last_partial_batch(configs):
+    result = cost()
+    assert result["num_steps"] == 27  # 3 epochs x (992 // 100)
+    assert result["rollouts"] == 27 * 800
+
+
+def test_gpu_hours_follow_the_fitted_formula(configs):
+    result = cost()
+    sizes = grpo(lora_r=16)
+    per_token = (te.GRPO_SECONDS_PER_TOKEN_PER_PARAM * sizes.num_params
+                 + te.GRPO_SECONDS_PER_TOKEN_PER_LORA_PARAM * sizes.lora_params)
+    expected = 800 * (2536 + 295) * per_token * 27 / 3600
+    low, mid, high = result["gpu_hours"]
+    assert mid == pytest.approx(expected)
+    assert low == pytest.approx(expected * te.GRPO_TIME_LOW_MULTIPLIER)
+    assert high == pytest.approx(expected * te.GRPO_TIME_HIGH_MULTIPLIER)
+
+
+def test_higher_rank_and_more_gpus(configs):
+    base = cost()
+    assert cost(lora_r=128)["gpu_hours"][1] > base["gpu_hours"][1]
+    four = cost(n_gpus=4)
+    assert four["gpu_hours"][1] == pytest.approx(base["gpu_hours"][1])
+    assert four["wall_hours"][1] == pytest.approx(base["wall_hours"][1] / 4)
+
+
+def test_price_and_default_response_length(configs):
+    result = cost(gpu_hour_price=2.0)
+    assert result["cost"][1] == pytest.approx(2.0 * result["gpu_hours"][1])
+    default = cost(mean_response_tokens=None, max_tokens=512)
+    assert default["tokens_per_step"] == 800 * (2536 + te.DEFAULT_RESPONSE_SHARE * 512)
+
+
+def test_throughput_bands_follow_the_time_bands(configs):
+    result = cost()
+    low, mid, high = result["tokens_per_second_per_gpu"]
+    assert low < mid < high
+    # the pessimistic throughput goes with the pessimistic (high) step time
+    assert low == pytest.approx(result["tokens_per_step"] / result["seconds_per_step"][2])
+
+
+def test_cost_needs_steps(configs):
+    with pytest.raises(ValueError, match="num_steps or num_prompts"):
+        cost(num_prompts=None)
+    with pytest.raises(ValueError, match=r"num_prompts \(50\)"):
+        cost(num_prompts=50)  # fewer prompts than one batch
+    with pytest.raises(ValueError, match="num_steps must be positive"):
+        cost(num_prompts=None, num_steps=0)
+    with pytest.raises(ValueError, match="num_iterations must be positive"):
+        cost(num_iterations=0)
+
+
+def test_the_deprecated_formula_is_still_exported():
+    import training_hub
+    assert training_hub.estimate_grpo_cost is te.estimate_grpo_cost
+    assert "estimate_grpo_cost" in training_hub.__all__
 
 
 # --- Time (sample run + extrapolation, like time_estimate for SFT / OSFT) ------------------
@@ -483,3 +616,39 @@ def test_the_report_names_the_epoch_count(tmp_path, capsys):
     te.time_estimate_grpo_from_file(str(path), sample_frac=0.5, num_epochs=3, verbose=1)
     out = capsys.readouterr().out
     assert "for 3 epochs:" in out and "for 1 epoch:" not in out
+
+
+def test_single_turn_records_missing_fields_are_filtered_like_the_backend(sample_run):
+    """_load_local_dataset drops single-turn records missing a required field before n_train,
+    so the estimator counts and samples only the valid ones."""
+    record = {"question": "q", "tools": [], "target_tool_name": "t", "target_arguments": {}}
+    with open("single.jsonl", "w") as f:
+        f.write("".join(json.dumps(record) + "\n" for _ in range(200)) + "{}\n" * 200)
+    te.time_estimate_grpo("m", "single.jsonl", prompt_batch_size=10, sample_frac=0.5, verbose=0,
+                          clean_up_artifacts=False)
+    (kwargs,) = sample_run
+    assert kwargs["n_train"] == 100  # half of the 200 valid records, not of 400
+    with open(kwargs["data_path"]) as f:
+        assert all(json.loads(line) == record for line in f)
+
+
+def test_custom_reward_records_are_not_filtered(sample_run):
+    """With a custom reward_fn the backend uses the records as they are."""
+    te.time_estimate_grpo("m", "train.jsonl", prompt_batch_size=10, sample_frac=0.1, verbose=0,
+                          reward_type="custom", clean_up_artifacts=False)
+    assert sample_run[0]["n_train"] == 40
+
+
+@pytest.mark.parametrize("clean_up", [True, False])
+def test_a_failed_run_is_cleaned_up_so_a_retry_can_reuse_ckpt_dir(sample_run, monkeypatch, clean_up):
+    import training_hub
+
+    def failing_lora_grpo(**kwargs):
+        raise ValueError("batch divisibility")
+
+    monkeypatch.setattr(training_hub, "lora_grpo", failing_lora_grpo)
+    with pytest.raises(ValueError, match="batch divisibility"):
+        te.time_estimate_grpo("m", "train.jsonl", prompt_batch_size=10, sample_frac=0.1, verbose=0,
+                              ckpt_dir="retry_ckpts", clean_up_artifacts=clean_up)
+    # cleaned up when asked to; otherwise the sample is kept for inspection
+    assert os.path.exists("retry_ckpts") is not clean_up

@@ -47,7 +47,7 @@ from .callbacks import TrainingHubCallback, TrainingHubContext, TrainingHubContr
 from .jit_checkpoint import JITCheckpointCallback, RemoteCheckpointSyncCallback
 from .hub_core import welcome
 from .profiling.memory_estimator import BasicEstimator, OSFTEstimatorExperimental, estimate, OSFTEstimator, LoRAEstimator, QLoRAEstimator, GRPOEstimator
-from .profiling.timing_estimator import time_estimate_grpo, time_estimate_grpo_from_file
+from .profiling.timing_estimator import time_estimate_grpo, time_estimate_grpo_from_file, estimate_grpo_cost
 from .algorithms.its_rollout import ITSRollout
 from .visualization import plot_loss
 
@@ -92,6 +92,7 @@ __all__ = [
     'GRPOEstimator',
     'time_estimate_grpo',
     'time_estimate_grpo_from_file',
+    'estimate_grpo_cost',
     'TrainingHubCallback',
     'TrainingHubContext',
     'TrainingHubControl',

@@ -68,6 +68,12 @@ VERL_FUSED_LOGITS_BYTES: int = 18
 # 1k-30k tokens, micro-batch 1).
 VERL_ACTIVATION_BYTES_PER_TOKEN_HIDDEN_LAYER: float = 2.7
 
+# The weight sync streams the actor's weights to vLLM through one GPU buffer of
+# rollout.checkpoint_engine.update_weights_bucket_megabytes, which the verl backend sets to 3072
+# (lora_grpo_verl.py). verl's BucketedWeightSender allocates it in the actor process for the whole
+# sync, whatever the model size and GPU count.
+VERL_WEIGHT_BUCKET_BYTES: int = 3072 * 1024**2
+
 # Where the estimator caches each model's sizes: a user cache directory, not the package
 # directory, which is often read-only (e.g. site-packages in containers). Tests point this
 # somewhere temporary. The cache is optional: if it can't be written, the estimate still works.
@@ -1352,8 +1358,8 @@ class GRPOEstimator(BasicEstimator):
         rollout:        model params + optimizer states + vLLM's reservation
         training:       model params + optimizer states + gradients + activations + outputs
         optimizer step: model params + optimizer states + gradients + AdamW's fp32 temporaries
-        weight sync:    model params + optimizer states + vLLM's bf16 weights + a full fp32
-                        copy of the model (gathered on every sync, LoRA and full GRPO)
+        weight sync:    model params + optimizer states + vLLM's bf16 weights + the fp32
+                        copies verl makes to send the weights (see _calc_additional)
 
     Calibrated on 5 verl 0.9.1 runs of Qwen/Qwen3-4B on 1 x H100 80GB (lora_r 16-128,
     gpu_memory_utilization=0.45, max_tokens=512, max_prompt_length=16384, load_format=dummy,
@@ -1389,9 +1395,14 @@ class GRPOEstimator(BasicEstimator):
                         longest prompt in the data plus max_tokens.
         lora_r (int | None): The LoRA rank. 0 or None means full GRPO (every weight trained).
         gpu_memory_utilization (float): vLLM's share of each GPU (lora_grpo's default: 0.45)
-        load_format (str): vLLM's rollout.load_format. Kept for the API: the full fp32 copy
-                        at weight sync is made with "dummy" and "safetensors" alike.
+        load_format (str): vLLM's rollout.load_format. The full fp32 copy at weight sync is
+                        made with "dummy" and "safetensors" alike; only layered_summon needs
+                        "safetensors" (the base weights preloaded in vLLM).
         tensor_parallel_size (int): vLLM's tensor parallel size
+        layered_summon (bool): verl's rollout.layered_summon. Meant to gather one FSDP unit at a
+                        time, but with verl 0.9.1's LoRA wrap policy it finds no unit to gather and
+                        falls back to a sharded state_dict of the whole model (see
+                        _calc_additional), which still avoids the 2 full copies of the default sync.
     """
     @override
     def __init__(
@@ -1406,9 +1417,14 @@ class GRPOEstimator(BasicEstimator):
         gpu_memory_utilization: float = 0.45,
         load_format: str = "dummy",
         tensor_parallel_size: int = 1,
+        layered_summon: bool = False,
     ):
         if not 0.0 < gpu_memory_utilization < 1.0:
             raise ValueError("gpu_memory_utilization must be in (0, 1)")
+        if layered_summon and lora_r and load_format == "dummy":
+            # verl's collect_lora_params raises the same error at the first weight sync
+            raise ValueError("layered_summon needs the base model preloaded in vLLM; "
+                             "set load_format='safetensors'")
         if lora_r is None:
             lora_r = 0  # as in the verl backend, None means full GRPO
         if lora_r < 0:
@@ -1432,6 +1448,7 @@ class GRPOEstimator(BasicEstimator):
         self.gpu_memory_utilization = gpu_memory_utilization
         self.load_format = load_format
         self.tensor_parallel_size = tensor_parallel_size
+        self.layered_summon = layered_summon
 
         # The actor's model: the text model, plus the vision tower for image-text configs.
         # verl's default target_modules="all-linear" adapts every linear layer except the
@@ -1567,13 +1584,28 @@ class GRPOEstimator(BasicEstimator):
             training:    with num_gpus > 1, FSDP gathering one decoder block and prefetching the next (bf16)
             optimizer step: torch AdamW's temporaries, one fp32 copy of the trained params
                          (sharded). Large for full GRPO (the actor's peak), tiny for LoRA.
-            weight sync: vLLM's bf16 weights + a full fp32 copy of the model, on every sync.
+            weight sync: vLLM's bf16 weights + the fp32 copies verl makes to send the weights,
+                         on every sync (allocation traces of verl 0.9.1, 2 x H100):
                          LoRA: collect_lora_params wraps the whole model in FSDP1's
                          summon_full_params, which materializes every weight in fp32 although
-                         only the adapters are sent. Full GRPO: the FSDP1 state_dict() is
-                         gathered up front. Both happen with any load_format. (layered_summon
-                         would gather one layer at a time, but needs load_format != "dummy" and
-                         more than one FSDP unit, so it fails on 1 GPU.)
+                         only the adapters are sent. With more than one GPU, the model is
+                         also moved to the CPU and back inside the summon, so a second full
+                         fp32 copy coexists with the gathered one (measured: 2.04x a full fp32
+                         model on the first sync, 1.86x later, on 2-8 GPUs; 1.02x on 1 GPU).
+                         The tensors are moved to the CPU before they are sent, so the transfer
+                         bucket (VERL_WEIGHT_BUCKET_BYTES) comes after the copies are freed.
+                         layered_summon (LoRA, more than one GPU, load_format != "dummy"):
+                         layered_summon_lora_params looks for "lora_" parameters in each FSDP
+                         unit, but verl's LoRA wrap policy makes every lora_A / lora_B Linear its
+                         own unit (parameter "weight"), so it finds none and falls back to
+                         get_peft_model_state_dict on the whole model. That FSDP1 state_dict()
+                         makes a sharded fp32 copy of every entry: the state_dict / num_gpus
+                         (Mistral-7B, 2 GPUs: 13.4 GiB measured, 13.5 predicted).
+                         Full GRPO: state_dict() makes the same sharded fp32 copies; then each
+                         entry is gathered in full (with more than one GPU) and copied into the
+                         transfer bucket, which is held for the whole sync. Llama-3.2-1B, 2 GPUs:
+                         2.79 (copies) + 3.00 (bucket) + 0.99 (the embedding gathered) GiB.
+                         The state_dict lists tied embeddings twice (embed_tokens and lm_head).
         """
         if phase == "rollout":
             return self.gpu_memory_utilization * self.gpu_memory + VERL_RUNTIME_OVERHEAD_BYTES
@@ -1584,7 +1616,17 @@ class GRPOEstimator(BasicEstimator):
             return gather + VERL_RUNTIME_OVERHEAD_BYTES
         if phase == "optimizer step":
             return self.num_trainable_params * FLOAT32_BYTES_N / self.num_gpus + VERL_RUNTIME_OVERHEAD_BYTES
-        synced = self.actor_params * FLOAT32_BYTES_N
+        embed = self._get_vocab_size() * self.hidden_size
+        tied = self._get_config().get_text_config().tie_word_embeddings
+        state_dict_copies = (self.actor_params + (embed if tied else 0)) * FLOAT32_BYTES_N / self.num_gpus
+        if not self.lora_r:
+            gathered = embed * FLOAT32_BYTES_N if self.num_gpus > 1 else 0
+            synced = state_dict_copies + gathered + VERL_WEIGHT_BUCKET_BYTES
+        elif self.layered_summon and self.load_format != "dummy" and self.num_gpus > 1:
+            synced = max(state_dict_copies, VERL_WEIGHT_BUCKET_BYTES)
+        else:
+            copies = 2 if self.num_gpus > 1 else 1
+            synced = max(copies * self.actor_params * FLOAT32_BYTES_N, VERL_WEIGHT_BUCKET_BYTES)
         vllm_weights = self.num_params * FLOAT16_BYTES_N / self.tensor_parallel_size
         return vllm_weights + synced + VERL_RUNTIME_OVERHEAD_BYTES
 
@@ -1641,6 +1683,7 @@ def estimate(
         gpu_memory_utilization: float = 0.45,
         load_format: str = "dummy",
         tensor_parallel_size: int = 1,
+        layered_summon: bool = False,
     ):
     """
     Convenience function for performing estimation
@@ -1690,6 +1733,8 @@ def estimate(
                                     pass the GPU's real total (nvidia-smi memory.total).
         load_format (str): lora_grpo/grpo only. verl's rollout.load_format (default "dummy").
         tensor_parallel_size (int): lora_grpo/grpo only. vLLM's tensor parallel size (default 1).
+        layered_summon (bool): lora_grpo only. verl's rollout.layered_summon (default False). Needs
+                                    load_format="safetensors"; lowers the weight-sync peak on more than one GPU.
 
     For lora_grpo/grpo (verl backend, see GRPOEstimator), num_gpus is n_gpus,
     max_seq_len is the longest prompt + response (verl trains one sequence per GPU per
@@ -1712,6 +1757,7 @@ def estimate(
                                     gpu_memory_utilization=gpu_memory_utilization,
                                     load_format=load_format,
                                     tensor_parallel_size=tensor_parallel_size,
+                                    layered_summon=layered_summon,
                                     verbose=verbose,
                                     trust_remote_code=trust_remote_code)
     elif training_method.lower() == "osft":
