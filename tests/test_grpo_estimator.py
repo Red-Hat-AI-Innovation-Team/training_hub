@@ -136,6 +136,37 @@ def test_full_grpo_sync_streams_sharded_copies_through_the_bucket(configs, num_g
                                                    + me.VERL_WEIGHT_BUCKET_BYTES + me.VERL_RUNTIME_OVERHEAD_BYTES)
 
 
+def test_full_grpo_gathers_the_largest_entry_not_always_the_embedding(monkeypatch, tmp_path, no_bucket):
+    """A wide MLP (or an MoE's fused expert tensor) can outgrow the embedding: here each MLP
+    projection is 2048 x 64 against a 256 x 64 embedding, so the gather is an MLP projection."""
+    wide = Qwen2Config(hidden_size=HIDDEN, intermediate_size=2048, num_hidden_layers=LAYERS, num_attention_heads=4,
+                       num_key_value_heads=2, vocab_size=VOCAB, tie_word_embeddings=True)
+    monkeypatch.setattr(me, "MODEL_STORAGE_PATH", str(tmp_path / "model_storage.csv"))
+    monkeypatch.setattr(me.AutoConfig, "from_pretrained", lambda path, **kwargs: copy.deepcopy(wide))
+    single, multi = grpo(lora_r=0, num_gpus=1), grpo(lora_r=0, num_gpus=2)
+    embed = VOCAB * HIDDEN
+    assert 2048 * HIDDEN > embed
+    vllm_weights = multi.num_params * 2
+    copies = (multi.num_params + embed) * 4 / 2
+    assert multi._calc_additional("weight sync") == (vllm_weights + copies + 2048 * HIDDEN * 4
+                                                     + me.VERL_RUNTIME_OVERHEAD_BYTES)
+    # one GPU gathers nothing
+    assert single._calc_additional("weight sync") == (vllm_weights + copies * 2 + me.VERL_RUNTIME_OVERHEAD_BYTES)
+
+
+def test_the_largest_entry_is_cached_and_old_caches_recompute_it(monkeypatch, tmp_path, configs, no_bucket):
+    """The CSV cache stores max_param_numel; a row written before it existed lacks the column,
+    and the estimate computes it instead of failing."""
+    import pandas as pd
+
+    first = grpo(lora_r=0, num_gpus=2)
+    sync = first._calc_additional("weight sync")
+    cache = pd.read_csv(me.MODEL_STORAGE_PATH)
+    assert cache["max_param_numel"].tolist() == [VOCAB * HIDDEN]
+    cache.drop(columns="max_param_numel").to_csv(me.MODEL_STORAGE_PATH, index=False)
+    assert grpo(lora_r=0, num_gpus=2)._calc_additional("weight sync") == sync
+
+
 def test_layered_summon_falls_back_to_a_sharded_state_dict(configs, no_bucket):
     """verl's LoRA wrap policy makes every lora_A / lora_B Linear its own FSDP unit, so
     layered_summon_lora_params finds no "lora_" parameters and falls back to
@@ -363,6 +394,14 @@ def test_the_deprecated_formula_is_still_exported():
 
 # --- Time (sample run + extrapolation, like time_estimate for SFT / OSFT) ------------------
 
+class FakeTokenizer:
+    """One token per character of the messages' content, plus one for the generation prompt.
+    Raises on a message without a role, as a chat template would."""
+    def apply_chat_template(self, messages, add_generation_prompt=False, tokenize=False):
+        assert add_generation_prompt and tokenize
+        return [0] * (sum(len(str(m.get("content", ""))) + (0 if m["role"] else 0) for m in messages) + 1)
+
+
 @pytest.fixture
 def sample_run(monkeypatch, tmp_path):
     """A 400-prompt dataset and a fake lora_grpo that logs 4 steps of 10 s after 30 s of set-up."""
@@ -383,6 +422,7 @@ def sample_run(monkeypatch, tmp_path):
 
     clock = iter([1000.0, 1070.0])  # 70 s of wall time: 40 s of steps + 30 s of set-up
     monkeypatch.setattr(training_hub, "lora_grpo", fake_lora_grpo)
+    monkeypatch.setattr(te, "_load_tokenizer", lambda path: FakeTokenizer())
     monkeypatch.setattr(te.time, "time", lambda: next(clock))
     return calls
 
@@ -632,11 +672,128 @@ def test_single_turn_records_missing_fields_are_filtered_like_the_backend(sample
         assert all(json.loads(line) == record for line in f)
 
 
-def test_custom_reward_records_are_not_filtered(sample_run):
-    """With a custom reward_fn the backend uses the records as they are."""
+def test_valid_custom_reward_records_are_all_used(sample_run):
+    """With a custom reward the backend uses every record with a question or messages."""
     te.time_estimate_grpo("m", "train.jsonl", prompt_batch_size=10, sample_frac=0.1, verbose=0,
                           reward_type="custom", clean_up_artifacts=False)
     assert sample_run[0]["n_train"] == 40
+
+
+@pytest.mark.parametrize("kwargs", [{"reward_type": "custom"}, {"reward_fn": "reward.py"}])
+def test_custom_reward_records_without_a_prompt_are_skipped_like_the_backend(sample_run, kwargs):
+    """_prepare_generic_data skips records with neither question nor messages. 200 valid records
+    and 200 empty ones are 2 batches of 100, not 4: sampling from all 400 left some samples with
+    fewer than 100 valid records, which verl turned into an empty train loader."""
+    with open("custom.jsonl", "w") as f:
+        f.write("".join(json.dumps({"question": f"q{i}", "ground_truth": "1"}) + "\n" for i in range(200)))
+        f.write("{}\n" * 200)
+    te.time_estimate_grpo("m", "custom.jsonl", prompt_batch_size=100, sample_frac=0.5, verbose=0,
+                          clean_up_artifacts=False, **kwargs)
+    (run,) = sample_run
+    assert run["n_train"] == 200  # both valid batches (the 2-batch minimum)
+    with open(run["data_path"]) as f:
+        assert all("question" in json.loads(line) for line in f)
+    with open("grpo_timing_temp_ckpts/training_metrics.jsonl.timing.json") as f:
+        timing = json.load(f)
+    assert (timing["full_prompts"], timing["sample_frac"]) == (200, 1.0)
+
+
+def test_custom_reward_applies_n_train_before_skipping(sample_run):
+    """The generic loader takes the first n_train records and then skips the invalid ones (the
+    tool-call loader filters first): with 100 empty records first and n_train=200, the full run
+    trains on 100 prompts, not 200."""
+    with open("custom.jsonl", "w") as f:
+        f.write("{}\n" * 100)
+        f.write("".join(json.dumps({"question": f"q{i}"}) + "\n" for i in range(300)))
+    te.time_estimate_grpo("m", "custom.jsonl", prompt_batch_size=10, sample_frac=0.2, n_train=200, verbose=0,
+                          reward_type="custom", clean_up_artifacts=False)
+    assert sample_run[0]["n_train"] == 20  # 20% of 100
+
+
+def test_math_records_are_used_as_they_are(sample_run):
+    """_prepare_math_data skips nothing (a record without a problem gets an empty one)."""
+    with open("math.jsonl", "w") as f:
+        f.write("".join(json.dumps({"problem": f"p{i}", "answer": "1"}) + "\n" for i in range(50)) + "{}\n" * 50)
+    te.time_estimate_grpo("m", "math.jsonl", prompt_batch_size=10, sample_frac=0.2, verbose=0,
+                          reward_type="math", clean_up_artifacts=False)
+    assert sample_run[0]["n_train"] == 20
+
+
+@pytest.mark.parametrize("reward_type", ["tool_call", "custom", "math"])
+def test_prompts_longer_than_max_prompt_length_are_not_counted(sample_run, reward_type):
+    """verl (data.filter_overlong_prompts=True) drops prompts longer than max_prompt_length. 200
+    short and 200 long questions are 2 batches of 100, not 4: sampling from all 400 left some
+    samples with fewer than 100 short prompts, which verl turned into an empty train loader."""
+    with open("mixed.jsonl", "w") as f:
+        for i in range(400):
+            question = "short" if i % 2 else "long " * 100
+            f.write(json.dumps({"question": question, "problem": question, "ground_truth": "1"}) + "\n")
+    te.time_estimate_grpo("m", "mixed.jsonl", prompt_batch_size=100, sample_frac=0.5, verbose=0,
+                          reward_type=reward_type, max_prompt_length=200, clean_up_artifacts=False)
+    (run,) = sample_run
+    assert run["n_train"] == 200
+    with open(run["data_path"]) as f:
+        assert {json.loads(line)["question"] for line in f} == {"short"}
+    with open("grpo_timing_temp_ckpts/training_metrics.jsonl.timing.json") as f:
+        timing = json.load(f)
+    # the backend's parquet still has all 400 rows (its save_freq comes from them); verl trains 200
+    assert (timing["full_prompts"], timing["accepted_prompts"], timing["sample_frac"]) == (400, 200, 1.0)
+
+
+def test_the_length_filter_keeps_the_n_train_boundary(sample_run):
+    """verl filters the n_train prompts the backend wrote; prompts past n_train don't replace the
+    dropped ones."""
+    with open("mixed.jsonl", "w") as f:
+        for i in range(400):
+            f.write(json.dumps({"question": "long " * 100 if i < 100 else "short"}) + "\n")
+    te.time_estimate_grpo("m", "mixed.jsonl", prompt_batch_size=10, sample_frac=0.2, n_train=200, verbose=0,
+                          reward_type="custom", max_prompt_length=200, clean_up_artifacts=False)
+    assert sample_run[0]["n_train"] == 20  # 20% of the 100 short prompts among the first 200
+
+
+def test_tool_call_prompts_include_the_embedded_tools(sample_run):
+    """The backend embeds the tools in the system prompt, so they count toward max_prompt_length."""
+    record = {"question": "q", "tools": [{"name": "t", "description": "d" * 300}], "target_tool_name": "t",
+              "target_arguments": {}}
+    with open("tools.jsonl", "w") as f:
+        f.write("".join(json.dumps(record) + "\n" for _ in range(40)))
+    with pytest.raises(ValueError, match="0 usable prompts"):
+        te.time_estimate_grpo("m", "tools.jsonl", prompt_batch_size=10, verbose=0, max_prompt_length=200)
+    te.time_estimate_grpo("m", "tools.jsonl", prompt_batch_size=10, sample_frac=0.5, verbose=0,
+                          max_prompt_length=2000, clean_up_artifacts=False)
+    assert sample_run[0]["n_train"] == 20
+
+
+def test_a_prompt_that_fails_to_tokenize_is_dropped(sample_run, monkeypatch):
+    """verl counts a prompt its tokenizer rejects as too long."""
+    class PickyTokenizer(FakeTokenizer):
+        def apply_chat_template(self, messages, **kwargs):
+            if "bad" in messages[-1]["content"]:
+                raise ValueError("template error")
+            return super().apply_chat_template(messages, **kwargs)
+
+    monkeypatch.setattr(te, "_load_tokenizer", lambda path: PickyTokenizer())
+    with open("picky.jsonl", "w") as f:
+        f.write("".join(json.dumps({"question": "bad" if i % 2 else "ok"}) + "\n" for i in range(40)))
+    te.time_estimate_grpo("m", "picky.jsonl", prompt_batch_size=10, sample_frac=1.0, verbose=0,
+                          reward_type="custom", clean_up_artifacts=False)
+    assert sample_run[0]["n_train"] == 20  # all of the 20 "ok" prompts, not 40
+
+
+def test_token_counts_match_verls_normalization():
+    """transformers 4 returns a list of ids, transformers 5 a BatchEncoding, possibly batched."""
+    from transformers import BatchEncoding
+
+    assert te._num_tokens([1, 2, 3]) == 3
+    assert te._num_tokens({"input_ids": [1, 2, 3], "attention_mask": [1, 1, 1]}) == 3
+    assert te._num_tokens(BatchEncoding({"input_ids": [[1, 2, 3]]})) == 3
+
+
+def test_saves_count_steps_after_the_length_filter():
+    """save_freq comes from the backend's parquet (400 rows: 40 steps // 2 saves = every 20
+    steps), but verl trains only the 200 accepted prompts: 20 steps, so 1 save, not 2."""
+    assert te.GRPOTimingEstimatorExperimental._full_run_saves(400, 10, 2, 1) == 2
+    assert te.GRPOTimingEstimatorExperimental._full_run_saves(400, 10, 2, 1, accepted_prompts=200) == 1
 
 
 @pytest.mark.parametrize("clean_up", [True, False])

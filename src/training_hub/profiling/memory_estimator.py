@@ -109,6 +109,7 @@ class _ModelStorage:
         self.lora_weight_size = load_param('lora_weight_size')
         self.osft_params = load_param('osft_params') 
         self.max_block_params = load_param('max_block_params')
+        self.max_param_numel = load_param('max_param_numel')
 
 
 class _PlacementSizer:
@@ -338,6 +339,7 @@ class BasicEstimator:
                 'lora_weight_size': self._calc_lora_weight_size(),
                 'osft_params': self._calc_osft_params(),
                 'max_block_params': self._calc_max_block_params(),
+                'max_param_numel': self._calc_max_param_numel(),
                 'cache_version': MODEL_STORAGE_VERSION,
             }
         data_out = pd.DataFrame.from_dict(self.model_storage, orient='index')
@@ -462,6 +464,18 @@ class BasicEstimator:
         """
         return max(sum(param.numel() for param in block.parameters())
                    for block in self.model.get_submodule(self._find_decoder_blocks()))
+
+
+    def _calc_max_param_numel(self) -> int:
+        """
+        The number of elements in the model's largest single parameter. Usually the embedding,
+        but not always: e.g. an MoE whose experts are stored as one fused tensor, or a small
+        vocabulary with a wide MLP.
+
+        Returns:
+            int: The largest parameter's element count
+        """
+        return max(param.numel() for param in self.model.parameters())
 
 
     def _calc_osft_params(self) -> int:
@@ -1605,6 +1619,8 @@ class GRPOEstimator(BasicEstimator):
                          entry is gathered in full (with more than one GPU) and copied into the
                          transfer bucket, which is held for the whole sync. Llama-3.2-1B, 2 GPUs:
                          2.79 (copies) + 3.00 (bucket) + 0.99 (the embedding gathered) GiB.
+                         The gather is the largest entry: usually the embedding, but e.g. an MoE's
+                         fused expert tensor or a wide MLP projection can be larger.
                          The state_dict lists tied embeddings twice (embed_tokens and lm_head).
         """
         if phase == "rollout":
@@ -1620,7 +1636,10 @@ class GRPOEstimator(BasicEstimator):
         tied = self._get_config().get_text_config().tie_word_embeddings
         state_dict_copies = (self.actor_params + (embed if tied else 0)) * FLOAT32_BYTES_N / self.num_gpus
         if not self.lora_r:
-            gathered = embed * FLOAT32_BYTES_N if self.num_gpus > 1 else 0
+            # Each entry is gathered in full, one at a time: the largest one sets the peak.
+            # (A cache from before max_param_numel was added lacks it: it's then computed.)
+            largest = max(embed, self._cached_or_computed('max_param_numel', self._calc_max_param_numel))
+            gathered = largest * FLOAT32_BYTES_N if self.num_gpus > 1 else 0
             synced = state_dict_copies + gathered + VERL_WEIGHT_BUCKET_BYTES
         elif self.layered_summon and self.load_format != "dummy" and self.num_gpus > 1:
             synced = max(state_dict_copies, VERL_WEIGHT_BUCKET_BYTES)

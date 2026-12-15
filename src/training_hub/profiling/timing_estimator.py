@@ -12,6 +12,34 @@ from datetime import timedelta
 from training_hub import sft, osft, lora_sft
 from training_hub.profiling.memory_estimator import GRPOEstimator
 
+# lora_grpo's default max_prompt_length (verl backend)
+DEFAULT_MAX_PROMPT_LENGTH = 16384
+
+
+def _load_tokenizer(model_path: str):
+    """The tokenizer verl builds the prompts with (the model's own)."""
+    from transformers import AutoTokenizer
+    return AutoTokenizer.from_pretrained(model_path)
+
+
+def _num_tokens(tokenized) -> int:
+    """
+    The number of tokens apply_chat_template(tokenize=True) returned, as verl's
+    normalize_token_ids counts them: transformers 4 returns a list of ids, transformers 5 a
+    BatchEncoding (a mapping with input_ids), possibly batched as [[ids]].
+    """
+    ids = tokenized
+    if isinstance(ids, dict) and "input_ids" in ids:
+        ids = ids["input_ids"]
+    elif hasattr(ids, "input_ids"):
+        ids = ids.input_ids
+    if hasattr(ids, "tolist"):
+        ids = ids.tolist()
+    ids = list(ids)
+    if len(ids) == 1 and isinstance(ids[0], (list, tuple)):
+        ids = list(ids[0])
+    return len(ids)
+
 """
 Code assisted by Cursor/Claude4
 This code is based on the scripts in the examples/scripts folder. 
@@ -482,6 +510,7 @@ class GRPOTimingEstimatorExperimental(TimingEstimatorExperimental):
         self.verbose = verbose
         self.prompt_batch_size = prompt_batch_size
         self.n_train = n_train
+        self.model_path = model_path
         self.saves_per_epoch = grpo_kwargs.get('saves_per_epoch', 1)
         if dataset_dir is None:  # only estimate_from_file will be used
             return
@@ -534,51 +563,116 @@ class GRPOTimingEstimatorExperimental(TimingEstimatorExperimental):
 
 
     @staticmethod
-    def _backend_prompts(records: list[dict], grpo_kwargs: dict) -> list[dict]:
+    def _data_mode(grpo_kwargs: dict) -> str:
         """
-        The prompts lora_grpo's verl backend trains on, before it applies n_train. In tool-call
-        mode, a local file is read by _load_local_dataset: single-turn records (detected from
-        the first record) are filtered to those with every required field, and multi-turn
-        traces are split into one prompt per tool call. Other modes (custom reward_fn, math)
-        use the records as they are.
+        The data mode the verl backend prepares the data in: a reward_fn with the default
+        reward_type is custom; "math" and "custom" are used as given; anything else is tool-call.
         """
         reward_type = grpo_kwargs.get('reward_type', 'tool_call')
-        if grpo_kwargs.get('reward_fn') is not None or reward_type != 'tool_call' or not records:
-            return records
+        if grpo_kwargs.get('reward_fn') is not None and reward_type == 'tool_call':
+            return 'custom'
+        return reward_type if reward_type in ('math', 'custom') else 'tool_call'
+
+
+    @classmethod
+    def _backend_prompts(cls, records: list[dict], grpo_kwargs: dict, n_train: int) -> list[tuple[dict, list | None]]:
+        """
+        The prompts lora_grpo's verl backend writes to its training parquet (the first n_train),
+        each as (record, prompt messages), in the backend's order of filtering and n_train:
+        - tool-call (local file, _load_local_dataset): single-turn records (detected from the first
+          record) are filtered to those with every required field, and multi-turn traces are split
+          into one prompt per tool call; then n_train applies.
+        - custom (_prepare_generic_data): n_train applies first; then records with neither
+          'question' nor 'messages' are skipped.
+        - math (_prepare_math_data): the first n_train records, none skipped.
+        The messages are built by the backend's own helpers, so verl's prompt-length filter can be
+        applied to them (see _accepted_prompts). They are None if the record can't be built
+        (verl's filter rejects such a prompt as well).
+        """
+        from training_hub.algorithms.lora_grpo_verl import _generic_prompt, _math_prompt, _tool_call_prompt
+
+        mode = cls._data_mode(grpo_kwargs)
+        system_prompt = grpo_kwargs.get('system_prompt')
+        if mode == 'math':
+            return [(r, _math_prompt(r, system_prompt)) for r in records[:n_train]]
+        if mode == 'custom':
+            pairs = ((r, _generic_prompt(r, system_prompt or "")) for r in records[:n_train])
+            return [(r, prompt) for r, prompt in pairs if prompt is not None]
+
         single_turn_fields = {"question", "tools", "target_tool_name", "target_arguments"}
-        if single_turn_fields.issubset(records[0].keys()):
-            return [r for r in records if single_turn_fields.issubset(r.keys())]
-        if "messages" in records[0]:
+        if records and single_turn_fields.issubset(records[0].keys()):
+            records = [r for r in records if single_turn_fields.issubset(r.keys())]
+        elif records and "messages" in records[0]:
             from training_hub.algorithms.lora_grpo import _decompose_multiturn_traces
-            return _decompose_multiturn_traces(records)
-        return records
+            records = _decompose_multiturn_traces(records)
+        pairs = []
+        for r in records[:n_train]:
+            try:
+                pairs.append((r, _tool_call_prompt(r)))
+            except (KeyError, TypeError, AttributeError):
+                pairs.append((r, None))
+        return pairs
+
+
+    @staticmethod
+    def _accepted_prompts(pairs: list[tuple[dict, list | None]], model_path: str,
+                          max_prompt_length: int) -> list[dict]:
+        """
+        The records whose prompt passes verl's prompt-length filter: the backend sets
+        data.filter_overlong_prompts=True, so RLHFDataset drops every prompt whose chat template
+        (add_generation_prompt=True, no tool schema: the backend embeds the tools in the system
+        prompt) is longer than max_prompt_length tokens, or fails to tokenize. Its token count is
+        computed with the model's tokenizer, as verl does.
+        """
+        tokenizer = _load_tokenizer(model_path)
+        accepted = []
+        for record, prompt in pairs:
+            if prompt is None:
+                continue
+            try:
+                tokens = tokenizer.apply_chat_template(prompt, add_generation_prompt=True, tokenize=True)
+            except Exception:  # verl counts a prompt it can't tokenize as too long
+                continue
+            if _num_tokens(tokens) <= max_prompt_length:
+                accepted.append(record)
+        return accepted
 
 
     def form_data_subset(self, dataset_dir: str, grpo_kwargs: dict | None=None):
         """
-        Sample sample_frac of the prompts the full run would use (the first n_train), as a whole
-        number of prompt batches (at least 2), and record the fraction of training steps sampled.
-        In tool-call mode, the records are first filtered or split into per-turn prompts, as the
-        backend does (see _backend_prompts).
+        Sample sample_frac of the prompts the full run trains on, as a whole number of prompt
+        batches (at least 2), and record the fraction of training steps sampled.
+        The prompts are the first n_train the backend writes to its training parquet (see
+        _backend_prompts), minus those verl's prompt-length filter drops (see _accepted_prompts),
+        so every sampled prompt is trained on and the sample has the batches it was sized for.
         The JSONL is read and written with json, as lora_grpo's _load_local_dataset reads it
         (pandas would fill missing keys with NaN and coerce values such as "007" to 7).
         """
+        grpo_kwargs = grpo_kwargs or {}
         with open(dataset_dir) as f:
             records = [json.loads(line) for line in f if line.strip()]
-        records = self._backend_prompts(records, grpo_kwargs or {})
-        full = min(len(records), self.n_train)
+        pairs = self._backend_prompts(records, grpo_kwargs, self.n_train)
+        max_prompt_length = grpo_kwargs.get('max_prompt_length') or DEFAULT_MAX_PROMPT_LENGTH
+        accepted = self._accepted_prompts(pairs, self.model_path, max_prompt_length)
+        full = len(accepted)
+        if full < len(pairs) and self.verbose:
+            print(f"{len(pairs) - full} of the {len(pairs)} prompts the full run would load are longer than "
+                  f"max_prompt_length={max_prompt_length} tokens (or can't be built); verl drops them, so the "
+                  f"estimate counts the {full} it trains on.")
         full_batches = full // self.prompt_batch_size  # verl drops the last partial batch
         if full_batches < 2:
-            raise ValueError(f"The dataset has {full} usable prompts; the estimate needs at least 2 prompt batches "
-                             f"({2 * self.prompt_batch_size}). Lower prompt_batch_size or add data.")
+            raise ValueError(f"The dataset has {full} usable prompts (within n_train and max_prompt_length); the "
+                             f"estimate needs at least 2 prompt batches ({2 * self.prompt_batch_size}). Lower "
+                             "prompt_batch_size or add data.")
         sample_batches = max(round(full_batches * self.sample_frac), 2)
         if sample_batches > round(full_batches * self.sample_frac):
             warnings.warn(f"sample_frac={self.sample_frac} gives fewer than 2 prompt batches; sampling "
                           f"{sample_batches} of {full_batches} batches.")
         num = sample_batches * self.prompt_batch_size
-        sampled = random.sample(records[:full], num)
+        sampled = random.sample(accepted, num)
         self.num_samples = num
-        self.full_prompts = full
+        self.full_prompts = len(pairs)  # the full run's parquet rows, from which the backend sets save_freq
+        self.accepted_prompts = full
         self.sample_frac = sample_batches / full_batches
         self.remaining_frac = 1.0 - self.sample_frac
         with open(self.sample_path, 'x') as f:  # 'x': never write through an existing file or link
@@ -610,7 +704,8 @@ class GRPOTimingEstimatorExperimental(TimingEstimatorExperimental):
             metrics_path = os.path.join(self.training_kwargs['ckpt_output_dir'], 'training_metrics.jsonl')
             with open(metrics_path + '.timing.json', 'w') as f:
                 json.dump({'wall_time_s': wall_time, 'sample_frac': self.sample_frac,
-                           'full_prompts': self.full_prompts, 'prompt_batch_size': self.prompt_batch_size,
+                           'full_prompts': self.full_prompts, 'accepted_prompts': self.accepted_prompts,
+                           'prompt_batch_size': self.prompt_batch_size,
                            'saves_per_epoch': self.saves_per_epoch}, f)
 
             low_time, high_time = self.estimate_from_file(metrics_path, num_epochs)
@@ -622,13 +717,17 @@ class GRPOTimingEstimatorExperimental(TimingEstimatorExperimental):
 
 
     @staticmethod
-    def _full_run_saves(full_prompts: int, prompt_batch_size: int, saves_per_epoch: int, num_epochs: int) -> int:
+    def _full_run_saves(full_prompts: int, prompt_batch_size: int, saves_per_epoch: int, num_epochs: int,
+                        accepted_prompts: int | None=None) -> int:
         """
         The number of checkpoint saves of the full run: lora_grpo's verl backend sets
-        save_freq = max(1, ceil(prompts / batch) // saves_per_epoch), and verl saves every
-        save_freq steps and at the last step.
+        save_freq = max(1, ceil(prompts / batch) // saves_per_epoch) from its parquet's rows
+        (full_prompts), and verl saves every save_freq steps and at the last step. The steps come
+        from the prompts left after verl's prompt-length filter (accepted_prompts; full_prompts if
+        not recorded).
         """
-        steps = (full_prompts // prompt_batch_size) * num_epochs
+        accepted = full_prompts if accepted_prompts is None else accepted_prompts
+        steps = (accepted // prompt_batch_size) * num_epochs
         save_freq = max(1, math.ceil(full_prompts / prompt_batch_size) // max(1, saves_per_epoch))
         return steps // save_freq + (1 if steps % save_freq else 0)
 
@@ -667,7 +766,8 @@ class GRPOTimingEstimatorExperimental(TimingEstimatorExperimental):
         if save_times and 'full_prompts' in timing:
             mean_save = sum(save_times) / len(save_times)
             saves = self._full_run_saves(timing['full_prompts'], timing['prompt_batch_size'],
-                                         timing.get('saves_per_epoch', 1), num_epochs)
+                                         timing.get('saves_per_epoch', 1), num_epochs,
+                                         timing.get('accepted_prompts'))
             extra_time = saves * mean_save
         else:
             final_time += sum(save_times)
