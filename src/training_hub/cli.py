@@ -200,6 +200,11 @@ def _define_params() -> None:
         "--rollout-fn": {"type": str, "callable": True, "help": "Dotted import path to async rollout function"},
         "--tasks": {"type": str, "json": True, "help": "Tasks as a JSON array (e.g. '[{\"prompt\": ...}]')"},
         "--reward-fn": {"type": str, "callable": True, "help": "Dotted import path to reward function"},
+        # NeMo Gym reward (verl backend)
+        "--reward-type": {"type": str, "help": "Reward for data-path mode: tool_call (default), math, custom, or gym"},
+        "--gym-url": {"type": str, "help": "Base URL of a running NeMo Gym resources server (reward-type gym)"},
+        "--gym-timeout": {"type": float, "help": "Per-request /verify timeout in seconds (default: 300)"},
+        "--gym-max-concurrency": {"type": int, "help": "Max in-flight /verify requests per reward worker (default: 64)"},
         # GRPO hyperparameters
         "--num-iterations": {"type": int, "default": 15, "help": "GRPO training iterations (default: 15)"},
         "--group-size": {"type": int, "default": 8, "help": "Rollouts per task (default: 8)"},
@@ -248,6 +253,11 @@ def _define_params() -> None:
         "--n-val": {"type": int, "default": 500, "help": "Number of validation samples (default: 500)"},
         # Custom reward
         "--reward-fn": {"type": str, "callable": True, "help": "Dotted import path to reward function"},
+        # NeMo Gym reward (verl backend)
+        "--reward-type": {"type": str, "help": "Reward for data-path mode: tool_call (default), math, custom, or gym"},
+        "--gym-url": {"type": str, "help": "Base URL of a running NeMo Gym resources server (reward-type gym)"},
+        "--gym-timeout": {"type": float, "help": "Per-request /verify timeout in seconds (default: 300)"},
+        "--gym-max-concurrency": {"type": int, "help": "Max in-flight /verify requests per reward worker (default: 64)"},
         # GRPO hyperparameters
         "--num-iterations": {"type": int, "default": 15, "help": "GRPO training iterations (default: 15)"},
         "--group-size": {"type": int, "default": 8, "help": "Rollouts per prompt (default: 8)"},

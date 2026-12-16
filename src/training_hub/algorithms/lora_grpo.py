@@ -916,6 +916,11 @@ class ARTLoRAGRPOBackend(Backend):
         engine shutdown (freeing GPU), saves results to disk, then force-exits.
         The parent reads results from disk.
         """
+        if algorithm_params.get("reward_type") == "gym":
+            raise ValueError(
+                "reward_type='gym' (NeMo Gym rewards) is only supported on the verl backend; "
+                "use backend='verl'"
+            )
         import multiprocessing as mp
 
         ckpt_output_dir = algorithm_params["ckpt_output_dir"]
@@ -1592,6 +1597,11 @@ class LoRAGRPOAlgorithm(Algorithm):
         rollout_fn: Optional[Callable] = None,
         tasks: Optional[List[Any]] = None,
         reward_fn: Optional[Callable] = None,
+        # NeMo Gym reward (verl backend)
+        reward_type: Optional[str] = None,
+        gym_url: Optional[str] = None,
+        gym_timeout: Optional[float] = None,
+        gym_max_concurrency: Optional[int] = None,
         # GRPO hyperparameters
         num_iterations: Optional[int] = None,
         group_size: Optional[int] = None,
@@ -1661,6 +1671,12 @@ class LoRAGRPOAlgorithm(Algorithm):
                 reward_fn: Optional reward function to override the default
                     tool_call_reward. Signature: (response, expected_name, expected_args) -> float.
 
+            NeMo Gym Reward (verl backend):
+                reward_type: 'tool_call' (default), 'math', 'custom' or 'gym'.
+                gym_url: Base URL of the NeMo Gym resources server (reward_type='gym').
+                gym_timeout: Per-request /verify timeout in seconds (default: 300).
+                gym_max_concurrency: Max in-flight /verify requests per reward worker (default: 64).
+
             GRPO Hyperparameters:
                 num_iterations: Number of GRPO training iterations (default: 15).
                 group_size: Rollouts per task for advantage estimation (default: 8).
@@ -1713,6 +1729,10 @@ class LoRAGRPOAlgorithm(Algorithm):
             "rollout_fn": rollout_fn,
             "tasks": tasks,
             "reward_fn": reward_fn,
+            "reward_type": reward_type,
+            "gym_url": gym_url,
+            "gym_timeout": gym_timeout,
+            "gym_max_concurrency": gym_max_concurrency,
             "num_iterations": num_iterations,
             "group_size": group_size,
             "prompt_batch_size": prompt_batch_size,
@@ -1768,6 +1788,11 @@ class LoRAGRPOAlgorithm(Algorithm):
             "rollout_fn": Callable,
             "tasks": list,
             "reward_fn": Callable,
+            # NeMo Gym reward (verl backend)
+            "reward_type": str,
+            "gym_url": str,
+            "gym_timeout": float,
+            "gym_max_concurrency": int,
             # GRPO hyperparameters
             "num_iterations": int,
             "group_size": int,
@@ -1829,6 +1854,11 @@ def lora_grpo(
     rollout_fn: Optional[Callable] = None,
     tasks: Optional[List[Any]] = None,
     reward_fn: Optional[Callable] = None,
+    # NeMo Gym reward (verl backend)
+    reward_type: Optional[str] = None,
+    gym_url: Optional[str] = None,
+    gym_timeout: Optional[float] = None,
+    gym_max_concurrency: Optional[int] = None,
     # GRPO hyperparameters
     num_iterations: int = 15,
     group_size: int = 8,
@@ -1893,6 +1923,17 @@ def lora_grpo(
         tasks: List of task objects passed to rollout_fn each iteration.
         reward_fn: Custom reward function for built-in tool-call mode.
             Signature: (response, expected_name, expected_args) -> float.
+        reward_type: Reward for data_path mode on the verl backend: 'tool_call'
+            (default), 'math', 'custom' (implied by reward_fn) or 'gym'. 'gym' scores
+            each rollout with a running NeMo Gym resources server's /verify endpoint;
+            data_path must then be a Gym JSONL file (rows with responses_create_params
+            plus the verifier's fields). Not supported on the ART backend.
+        gym_url: Base URL of the NeMo Gym resources server (reward_type='gym'),
+            e.g. 'http://localhost:8000'. Any LLM judge or sandbox the verifier needs
+            is configured on that server.
+        gym_timeout: Per-request /verify timeout in seconds (default: 300).
+        gym_max_concurrency: Max in-flight /verify requests per verl reward worker
+            (default: 64).
 
         num_iterations: GRPO training iterations (default: 15).
         group_size: Rollouts per task for advantage estimation (default: 8).
@@ -1995,6 +2036,10 @@ def lora_grpo(
         rollout_fn=rollout_fn,
         tasks=tasks,
         reward_fn=reward_fn,
+        reward_type=reward_type,
+        gym_url=gym_url,
+        gym_timeout=gym_timeout,
+        gym_max_concurrency=gym_max_concurrency,
         num_iterations=num_iterations,
         group_size=group_size,
         prompt_batch_size=prompt_batch_size,
@@ -2035,6 +2080,11 @@ def grpo(
     n_val: int = 500,
     # Custom rollout mode
     reward_fn: Optional[Callable] = None,
+    # NeMo Gym reward (verl backend)
+    reward_type: Optional[str] = None,
+    gym_url: Optional[str] = None,
+    gym_timeout: Optional[float] = None,
+    gym_max_concurrency: Optional[int] = None,
     # GRPO hyperparameters
     num_iterations: int = 15,
     group_size: int = 8,
@@ -2080,6 +2130,17 @@ def grpo(
 
         reward_fn: Custom reward function. For generic data, signature:
             (data_source, solution_str, ground_truth) -> float.
+        reward_type: Reward for data_path mode on the verl backend: 'tool_call'
+            (default), 'math', 'custom' (implied by reward_fn) or 'gym'. 'gym' scores
+            each rollout with a running NeMo Gym resources server's /verify endpoint;
+            data_path must then be a Gym JSONL file (rows with responses_create_params
+            plus the verifier's fields).
+        gym_url: Base URL of the NeMo Gym resources server (reward_type='gym'),
+            e.g. 'http://localhost:8000'. Any LLM judge or sandbox the verifier needs
+            is configured on that server.
+        gym_timeout: Per-request /verify timeout in seconds (default: 300).
+        gym_max_concurrency: Max in-flight /verify requests per verl reward worker
+            (default: 64).
 
         num_iterations: GRPO training epochs (default: 15).
         group_size: Rollouts per prompt for advantage estimation (default: 8).
@@ -2146,6 +2207,10 @@ def grpo(
         n_train=n_train,
         n_val=n_val,
         reward_fn=reward_fn,
+        reward_type=reward_type,
+        gym_url=gym_url,
+        gym_timeout=gym_timeout,
+        gym_max_concurrency=gym_max_concurrency,
         num_iterations=num_iterations,
         group_size=group_size,
         prompt_batch_size=prompt_batch_size,

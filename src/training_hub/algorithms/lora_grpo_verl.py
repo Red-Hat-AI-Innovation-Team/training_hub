@@ -40,6 +40,7 @@ import torch
 from torch.distributed.tensor import DTensor
 
 from . import Backend, AlgorithmRegistry
+from .verl_gym_reward import responses_tools_to_chat
 from .lora_grpo import _load_local_dataset, _load_tool_call_dataset
 
 logger = logging.getLogger(__name__)
@@ -78,6 +79,13 @@ def _prepare_verl_data(
             data_path, train_path, val_path,
             n_train=n_train, n_val=n_val,
             system_prompt=system_prompt, data_source=data_source,
+        )
+
+    if reward_type == "gym":
+        return _prepare_gym_data(
+            data_path, train_path, val_path,
+            n_train=n_train, n_val=n_val,
+            system_prompt=system_prompt, data_source=data_source or "gym",
         )
 
     if reward_type == "custom":
@@ -238,6 +246,183 @@ def _prepare_generic_data(
     logger.info("Prepared generic data: %d train, %d val", len(train_rows),
                 len(val_samples) if val_samples else min(5, len(train_rows)))
     return train_path, val_path
+
+
+_GYM_TOOLS_INSTRUCTION = (
+    "\n\nYou have access to the following tools. To call a tool, respond with one "
+    "<tool_call></tool_call> block per call, each containing a JSON object: "
+    '<tool_call>{{"name": "tool_name", "arguments": {{"arg1": "value1"}}}}</tool_call>'
+    "\n\nTools:\n{tools}"
+)
+
+
+def _gym_content_to_text(content: Any, row_index: int) -> str:
+    """Flatten Responses-API message content (str or list of parts) to text."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    texts = []
+    for part in content:
+        if isinstance(part, str):
+            texts.append(part)
+        elif isinstance(part, dict) and part.get("type") in ("input_text", "output_text", "text"):
+            texts.append(part.get("text", ""))
+        else:
+            kind = part.get("type") if isinstance(part, dict) else type(part).__name__
+            raise ValueError(
+                f"Gym row {row_index}: content part of type {kind!r} is not supported "
+                "(text-only training; image/audio inputs need a multimodal policy)"
+            )
+    return "".join(texts)
+
+
+def _gym_row_to_prompt(row: dict, row_index: int, system_prompt: Optional[str]) -> list[dict]:
+    """Build the chat prompt the policy sees from a NeMo Gym row.
+
+    ``responses_create_params.input`` (a string or a list of message items) becomes the
+    messages; ``developer`` maps to ``system``. Tool schemas from
+    ``responses_create_params.tools`` are described in the system prompt (the verl backend
+    runs verl's single-turn agent loop, which does not pass tools to the chat template).
+    """
+    params = row.get("responses_create_params")
+    if not isinstance(params, dict) or "input" not in params:
+        raise ValueError(f"Gym row {row_index}: missing responses_create_params.input")
+
+    raw_input = params["input"]
+    if isinstance(raw_input, str):
+        raw_input = [{"role": "user", "content": raw_input}]
+
+    messages = []
+    for item in raw_input:
+        item_type = item.get("type", "message")
+        if item_type != "message":
+            raise ValueError(
+                f"Gym row {row_index}: input item of type {item_type!r} is not supported "
+                "for single-turn gym rewards (recorded tool calls / outputs need the "
+                "multi-turn gym agent)"
+            )
+        role = item.get("role", "user")
+        if role == "developer":
+            role = "system"
+        messages.append({"role": role, "content": _gym_content_to_text(item.get("content"), row_index)})
+
+    # Add the caller's default system prompt only if the row has none.
+    if system_prompt and not any(m["role"] == "system" for m in messages):
+        messages.insert(0, {"role": "system", "content": system_prompt})
+
+    tools = responses_tools_to_chat(params.get("tools") or [])
+    if tools:
+        instruction = _GYM_TOOLS_INSTRUCTION.format(
+            tools=json.dumps([t["function"] for t in tools], indent=2)
+        )
+        if messages and messages[0]["role"] == "system":
+            messages[0] = {"role": "system", "content": messages[0]["content"] + instruction}
+        else:
+            messages.insert(0, {"role": "system", "content": instruction.lstrip()})
+    return messages
+
+
+def _prepare_gym_data(
+    data_path: str,
+    train_path: str,
+    val_path: str,
+    n_train: int = 5000,
+    n_val: int = 500,
+    system_prompt: Optional[str] = None,
+    data_source: str = "gym",
+) -> tuple[str, str]:
+    """Prepare NeMo Gym JSONL rows for verl GRPO scored by a Gym server's ``/verify``.
+
+    Each row is a Gym dataset row: ``responses_create_params`` (``input`` and optional
+    ``tools``) plus whatever fields the verifier reads (``expected_answer``,
+    ``verifier_metadata``, ...). The prompt is built from ``responses_create_params``; the
+    full row is kept as a JSON string in ``extra_info["gym_row"]`` (a string, because rows
+    of one verifier can have heterogeneous nested fields that Parquet can't type) and sent
+    back unchanged with the response.
+    """
+    if not data_path.endswith((".json", ".jsonl")):
+        raise ValueError(f"reward_type='gym' needs a local Gym JSONL file, got {data_path!r}")
+    with open(data_path) as f:
+        if data_path.endswith(".json"):
+            raw = json.load(f)
+        else:
+            raw = [json.loads(line) for line in f if line.strip()]
+
+    def build_rows(data, offset):
+        rows = []
+        for i, row in enumerate(data, start=offset):
+            rows.append({
+                "data_source": data_source,
+                "prompt": _gym_row_to_prompt(row, i, system_prompt),
+                "reward_model": {"style": "rule", "ground_truth": ""},
+                "extra_info": {"index": i, "gym_row": json.dumps(row)},
+            })
+        return rows
+
+    train_rows = build_rows(raw[:n_train], 0)
+    if not train_rows:
+        raise ValueError(f"No Gym rows found in {data_path}")
+    val_rows = build_rows(raw[n_train:n_train + n_val], n_train) if n_val > 0 else []
+    if not val_rows:
+        # verl requires a val file; reuse a few train rows.
+        val_rows = train_rows[:min(50, len(train_rows))]
+
+    pd.DataFrame(train_rows).to_parquet(train_path, index=False)
+    pd.DataFrame(val_rows).to_parquet(val_path, index=False)
+    logger.info("Prepared gym data: %d train, %d val (%s)", len(train_rows), len(val_rows), data_path)
+    return train_path, val_path
+
+
+def _write_gym_reward_function(output_dir: str) -> str:
+    """Copy the NeMo Gym ``/verify`` reward module next to the run for verl to load."""
+    src = os.path.join(os.path.dirname(__file__), "verl_gym_reward.py")
+    dst = os.path.join(output_dir, "verl_gym_reward.py")
+    shutil.copy2(src, dst)
+    return dst
+
+
+def _check_gym_server(gym_url: str, timeout: float = 10.0) -> None:
+    """Fail fast if the Gym server is unreachable or has no ``/verify`` endpoint."""
+    import urllib.error
+    import urllib.request
+
+    url = gym_url.rstrip("/") + "/openapi.json"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            spec = json.load(resp)
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise RuntimeError(
+            f"Cannot reach the NeMo Gym server at {gym_url} ({e}). Start the resources server "
+            "for your verifier first and pass its base URL as gym_url."
+        ) from e
+    if "/verify" not in spec.get("paths", {}):
+        raise RuntimeError(f"{gym_url} is reachable but has no /verify endpoint; is it a Gym resources server?")
+
+
+def _gym_reward_overrides(reward_path: str, algorithm_params: Dict[str, Any]) -> list[str]:
+    """Hydra overrides that load verl_gym_reward.compute_score with the Gym server settings.
+
+    ``reward_kwargs`` is not in verl's generated reward YAML, hence the ``+`` prefix; string
+    values are quoted so URLs (``:``/``/``) survive Hydra's override grammar.
+    """
+    prefix = "+reward.custom_reward_function.reward_kwargs"
+    overrides = [
+        f"reward.custom_reward_function.path={reward_path}",
+        "reward.custom_reward_function.name=compute_score",
+        f"{prefix}.gym_url='{algorithm_params['gym_url']}'",
+    ]
+    optional = {
+        "gym_timeout": float,
+        "gym_max_concurrency": int,
+        "gym_strip_thinking": bool,
+        "gym_max_failure_rate": float,
+    }
+    for key, cast in optional.items():
+        value = algorithm_params.get(key)
+        if value is not None:
+            overrides.append(f"{prefix}.{key}={cast(value)}")
+    return overrides
 
 
 def _prepare_math_data(
@@ -892,6 +1077,13 @@ class VeRLLoRAGRPOBackend(Backend):
         reward_type = algorithm_params.get("reward_type", "tool_call")
         if reward_fn is not None and reward_type == "tool_call":
             reward_type = "custom"
+        if reward_type == "gym":
+            if reward_fn is not None:
+                raise ValueError("reward_type='gym' scores with the Gym server; do not also pass reward_fn")
+            gym_url = algorithm_params.get("gym_url")
+            if not gym_url:
+                raise ValueError("reward_type='gym' needs gym_url, the base URL of a running NeMo Gym resources server")
+            _check_gym_server(gym_url)
 
         data_dir = os.path.join(ckpt_output_dir, "verl_data")
         train_path, val_path = _prepare_verl_data(
@@ -914,6 +1106,8 @@ class VeRLLoRAGRPOBackend(Backend):
             _write_agent_loop(ckpt_output_dir)
         elif reward_type == "math":
             reward_path = _write_math_reward_function(ckpt_output_dir)
+        elif reward_type == "gym":
+            reward_path = _write_gym_reward_function(ckpt_output_dir)
         else:
             reward_path = None
 
@@ -1079,6 +1273,8 @@ class VeRLLoRAGRPOBackend(Backend):
                 f"reward.custom_reward_function.path={reward_path}",
                 "reward.custom_reward_function.name=math_compute_score",
             ])
+        elif reward_type == "gym":
+            cmd.extend(_gym_reward_overrides(reward_path, algorithm_params))
 
         # Experiment tracking (with env var fallbacks, matching other algorithms)
         loggers = ["console"]
