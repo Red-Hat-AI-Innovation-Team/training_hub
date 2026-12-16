@@ -32,6 +32,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -43,6 +44,90 @@ from . import Backend, AlgorithmRegistry
 from .lora_grpo import _load_local_dataset, _load_tool_call_dataset
 
 logger = logging.getLogger(__name__)
+
+# The system prompt math mode uses when none is given
+MATH_SYSTEM_PROMPT = "Please reason step by step, and put your final answer within \\boxed{}."
+
+
+def _tool_call_prompt(sample: dict) -> list[dict]:
+    """The prompt messages (everything the model sees before generating) of a tool-call sample.
+
+    The tools are embedded in the system prompt, so verl's tokenizer sees them without a tool
+    schema. Also used by the GRPO timing estimator to apply verl's prompt-length filter.
+    """
+    prompt = [{"role": "system", "content": sample.get("system_prompt", "")}]
+    prompt.append({"role": "user", "content": sample["question"]})
+    # Add GT context for multi-turn samples
+    for ctx_msg in sample.get("context_messages", []):
+        msg = dict(ctx_msg)
+        # Ensure tool_calls arguments are dicts, not JSON strings
+        # (required by Qwen3.5 chat template which calls .items() on them)
+        if "tool_calls" in msg and msg["tool_calls"]:
+            fixed_calls = []
+            for tc in msg["tool_calls"]:
+                tc = dict(tc)
+                if "function" in tc:
+                    fn = dict(tc["function"])
+                    if isinstance(fn.get("arguments"), str):
+                        try:
+                            parsed = json.loads(fn["arguments"])
+                            fn["arguments"] = parsed if isinstance(parsed, dict) else {}
+                        except (json.JSONDecodeError, TypeError):
+                            fn["arguments"] = {}
+                    tc["function"] = fn
+                fixed_calls.append(tc)
+            msg["tool_calls"] = fixed_calls
+        prompt.append(msg)
+
+    tools = sample.get("tools", [])
+
+    # Embed tools in the system prompt so the model sees tool definitions
+    # during generation. This is simpler than configuring verl's tool agent
+    # loop and works with the default SingleTurnAgentLoop.
+    if tools:
+        tools_text = json.dumps(tools, indent=2)
+        tools_instruction = (
+            "\n\nYou have access to the following tools. To call a tool, "
+            "respond with a JSON object in this format: "
+            '{"name": "tool_name", "arguments": {"arg1": "value1"}}\n\n'
+            f"Tools:\n{tools_text}"
+        )
+        if prompt and prompt[0]["role"] == "system":
+            prompt[0] = {
+                "role": "system",
+                "content": prompt[0]["content"] + tools_instruction,
+            }
+        else:
+            prompt.insert(0, {"role": "system", "content": tools_instruction})
+    return prompt
+
+
+def _generic_prompt(sample: dict, system_prompt: Optional[str] = None) -> Optional[list[dict]]:
+    """The prompt messages of a generic (custom reward) sample, from 'messages' or 'question'.
+
+    Returns None for a sample with neither, which _prepare_generic_data skips.
+    """
+    if "messages" in sample:
+        return sample["messages"]
+    if "question" in sample:
+        prompt = []
+        if system_prompt:
+            prompt.append({"role": "system", "content": system_prompt})
+        prompt.append({"role": "user", "content": sample["question"]})
+        return prompt
+    return None
+
+
+def _math_prompt(sample: dict, system_prompt: Optional[str] = None) -> list[dict]:
+    """The prompt messages of a math sample (its 'problem', or 'question')."""
+    if system_prompt is None:
+        system_prompt = MATH_SYSTEM_PROMPT
+    # Support both 'problem' and 'question' field names
+    problem_text = sample.get("problem") or sample.get("question", "")
+    return [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": problem_text},
+    ]
 
 
 def _prepare_verl_data(
@@ -99,51 +184,7 @@ def _prepare_verl_data(
     def samples_to_parquet(samples, path):
         rows = []
         for s in samples:
-            # Build the prompt messages (everything the model sees before generating)
-            prompt = [{"role": "system", "content": s.get("system_prompt", "")}]
-            prompt.append({"role": "user", "content": s["question"]})
-            # Add GT context for multi-turn samples
-            for ctx_msg in s.get("context_messages", []):
-                msg = dict(ctx_msg)
-                # Ensure tool_calls arguments are dicts, not JSON strings
-                # (required by Qwen3.5 chat template which calls .items() on them)
-                if "tool_calls" in msg and msg["tool_calls"]:
-                    fixed_calls = []
-                    for tc in msg["tool_calls"]:
-                        tc = dict(tc)
-                        if "function" in tc:
-                            fn = dict(tc["function"])
-                            if isinstance(fn.get("arguments"), str):
-                                try:
-                                    parsed = json.loads(fn["arguments"])
-                                    fn["arguments"] = parsed if isinstance(parsed, dict) else {}
-                                except (json.JSONDecodeError, TypeError):
-                                    fn["arguments"] = {}
-                            tc["function"] = fn
-                        fixed_calls.append(tc)
-                    msg["tool_calls"] = fixed_calls
-                prompt.append(msg)
-
-            tools = s.get("tools", [])
-
-            # Embed tools in the system prompt so the model sees tool definitions
-            # during generation. This is simpler than configuring verl's tool agent
-            # loop and works with the default SingleTurnAgentLoop.
-            if tools:
-                tools_text = json.dumps(tools, indent=2)
-                tools_instruction = (
-                    "\n\nYou have access to the following tools. To call a tool, "
-                    "respond with a JSON object in this format: "
-                    '{"name": "tool_name", "arguments": {"arg1": "value1"}}\n\n'
-                    f"Tools:\n{tools_text}"
-                )
-                if prompt and prompt[0]["role"] == "system":
-                    prompt[0] = {
-                        "role": "system",
-                        "content": prompt[0]["content"] + tools_instruction,
-                    }
-                else:
-                    prompt.insert(0, {"role": "system", "content": tools_instruction})
+            prompt = _tool_call_prompt(s)
 
             row = {
                 "prompt": prompt,
@@ -204,15 +245,8 @@ def _prepare_generic_data(
     def build_rows(data):
         rows = []
         for i, s in enumerate(data):
-            # Build prompt from 'messages' or 'question'
-            if "messages" in s:
-                prompt = s["messages"]
-            elif "question" in s:
-                prompt = []
-                if default_sys:
-                    prompt.append({"role": "system", "content": default_sys})
-                prompt.append({"role": "user", "content": s["question"]})
-            else:
+            prompt = _generic_prompt(s, default_sys)
+            if prompt is None:
                 logger.warning("Sample %d has no 'question' or 'messages', skipping", i)
                 continue
 
@@ -257,12 +291,6 @@ def _prepare_math_data(
     Returns:
         (train_parquet_path, val_parquet_path)
     """
-    if system_prompt is None:
-        system_prompt = (
-            "Please reason step by step, and put your final answer "
-            "within \\boxed{}."
-        )
-
     with open(data_path) as f:
         raw = [json.loads(line) for line in f if line.strip()]
 
@@ -282,15 +310,10 @@ def _prepare_math_data(
 
     rows = []
     for i, p in enumerate(raw):
-        # Support both 'problem' and 'question' field names
-        problem_text = p.get("problem") or p.get("question", "")
         answer = str(p.get("answer", ""))
 
         row = {
-            "prompt": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": problem_text},
-            ],
+            "prompt": _math_prompt(p, system_prompt),
             "reward_model": {
                 "ground_truth": answer,
             },
@@ -1186,6 +1209,8 @@ class VeRLLoRAGRPOBackend(Backend):
                         "response_length_mean": raw.get("response_length/mean"),
                         "prompt_length_mean": raw.get("prompt_length/mean"),
                         "wall_time_s": raw.get("timing_s/step"),
+                        # part of timing_s/step; the timing estimator separates it
+                        "save_checkpoint_s": raw.get("timing_s/save_checkpoint"),
                     }
                     entry = {k: v for k, v in entry.items() if v is not None}
                     reward_history.append(entry.get("mean_reward", 0))
@@ -1236,6 +1261,8 @@ class VeRLLoRAGRPOBackend(Backend):
                         "response_length_mean": raw.get("response_length/mean"),
                         "prompt_length_mean": raw.get("prompt_length/mean"),
                         "wall_time_s": raw.get("timing_s/step"),
+                        # part of timing_s/step; the timing estimator separates it
+                        "save_checkpoint_s": raw.get("timing_s/save_checkpoint"),
                     }
                     entry = {k: v for k, v in entry.items() if v is not None}
                     reward_history.append(entry.get("mean_reward", 0))
@@ -1245,7 +1272,10 @@ class VeRLLoRAGRPOBackend(Backend):
         # Post-training: normalize checkpoints into flat adapter dirs
         # (matching ART's format for uniform vLLM loading)
         checkpoint_dir = os.path.join(ckpt_output_dir, "checkpoints")
+        # Timed for the timing estimator: this runs once per retained checkpoint, outside verl's steps
+        export_start = time.time()
         adapter_checkpoints = _normalize_verl_checkpoints(checkpoint_dir)
+        adapter_export_s = time.time() - export_start
         if lora_r and not adapter_checkpoints:
             raise RuntimeError(
                 f"verl training finished but no LoRA adapter could be exported from {checkpoint_dir}; "
@@ -1256,6 +1286,7 @@ class VeRLLoRAGRPOBackend(Backend):
             "status": "success",
             "checkpoint_path": checkpoint_dir,
             "adapter_checkpoints": adapter_checkpoints,
+            "adapter_export_s": adapter_export_s,
             "reward_history": reward_history,
             "backend": "verl",
             "model_path": model_path,
