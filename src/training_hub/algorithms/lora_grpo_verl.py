@@ -32,6 +32,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -1271,7 +1272,10 @@ class VeRLLoRAGRPOBackend(Backend):
         # Post-training: normalize checkpoints into flat adapter dirs
         # (matching ART's format for uniform vLLM loading)
         checkpoint_dir = os.path.join(ckpt_output_dir, "checkpoints")
+        # Timed for the timing estimator: this runs once per retained checkpoint, outside verl's steps
+        export_start = time.time()
         adapter_checkpoints = _normalize_verl_checkpoints(checkpoint_dir)
+        adapter_export_s = time.time() - export_start
         if lora_r and not adapter_checkpoints:
             raise RuntimeError(
                 f"verl training finished but no LoRA adapter could be exported from {checkpoint_dir}; "
@@ -1282,6 +1286,7 @@ class VeRLLoRAGRPOBackend(Backend):
             "status": "success",
             "checkpoint_path": checkpoint_dir,
             "adapter_checkpoints": adapter_checkpoints,
+            "adapter_export_s": adapter_export_s,
             "reward_history": reward_history,
             "backend": "verl",
             "model_path": model_path,

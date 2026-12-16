@@ -605,6 +605,8 @@ class GRPOTimingEstimatorExperimental(TimingEstimatorExperimental):
         elif records and "messages" in records[0]:
             from training_hub.algorithms.lora_grpo import _decompose_multiturn_traces
             records = _decompose_multiturn_traces(records)
+        else:  # unrecognized first record: the backend loads no samples
+            records = []
         pairs = []
         for r in records[:n_train]:
             try:
@@ -697,8 +699,9 @@ class GRPOTimingEstimatorExperimental(TimingEstimatorExperimental):
         # divisibility), so a corrected retry can reuse ckpt_dir
         try:
             start = time.time()
-            _ = lora_grpo(**self.training_kwargs)
+            result = lora_grpo(**self.training_kwargs)
             wall_time = time.time() - start
+            result = result if isinstance(result, dict) else {}
 
             # Record the sample run's wall time and shape next to its metrics, for estimate_from_file
             metrics_path = os.path.join(self.training_kwargs['ckpt_output_dir'], 'training_metrics.jsonl')
@@ -706,7 +709,10 @@ class GRPOTimingEstimatorExperimental(TimingEstimatorExperimental):
                 json.dump({'wall_time_s': wall_time, 'sample_frac': self.sample_frac,
                            'full_prompts': self.full_prompts, 'accepted_prompts': self.accepted_prompts,
                            'prompt_batch_size': self.prompt_batch_size,
-                           'saves_per_epoch': self.saves_per_epoch}, f)
+                           'saves_per_epoch': self.saves_per_epoch,
+                           # the post-training adapter exports, one per retained checkpoint
+                           'adapter_exports': len(result.get('adapter_checkpoints') or []),
+                           'adapter_export_s': float(result.get('adapter_export_s') or 0.0)}, f)
 
             low_time, high_time = self.estimate_from_file(metrics_path, num_epochs)
         finally:
@@ -738,7 +744,8 @@ class GRPOTimingEstimatorExperimental(TimingEstimatorExperimental):
         If the run's wall time was recorded (training_metrics.jsonl.timing.json, written by
         estimate), the time outside the steps counts as warmup; otherwise warmup is 0. That
         file also records the fraction of training steps actually sampled, which then replaces
-        the sample_frac given here, and the full run's size, used to count its checkpoint saves.
+        the sample_frac given here, and the full run's size, used to count its checkpoint saves
+        and the adapter exports that follow them (the sample's exports are not warmup).
 
         Args:
             file_path (str): The path to training_metrics.jsonl.
@@ -757,20 +764,27 @@ class GRPOTimingEstimatorExperimental(TimingEstimatorExperimental):
                 self.sample_frac = recorded_frac
                 self.remaining_frac = 1.0 - recorded_frac
 
-        warmup_time, final_time, total_steps, save_times = self._grpo_metrics_parse(file_path)
+        warmup_time, final_time, total_steps, save_times, export_s = self._grpo_metrics_parse(file_path)
 
         # Checkpoint saves: the sample's are taken out of the step times; the full run's are
         # added back at the sample's mean save time. Without the full run's size, the sample's
         # saves stay in the step times (and scale with the steps).
+        # Adapter exports (after training, one per retained checkpoint; verl keeps them all) are
+        # taken out of the warmup likewise, and added back once per full-run save.
         extra_time = 0.0
-        if save_times and 'full_prompts' in timing:
-            mean_save = sum(save_times) / len(save_times)
+        exports = timing.get('adapter_exports', 0)
+        if 'full_prompts' in timing and (save_times or exports):
             saves = self._full_run_saves(timing['full_prompts'], timing['prompt_batch_size'],
                                          timing.get('saves_per_epoch', 1), num_epochs,
                                          timing.get('accepted_prompts'))
-            extra_time = saves * mean_save
+            if save_times:
+                extra_time += saves * sum(save_times) / len(save_times)
+            if exports:
+                extra_time += saves * export_s / exports
         else:
             final_time += sum(save_times)
+            final_time += export_s
+            warmup_time += export_s
 
         if num_epochs == 1:
             if self.verbose > 0:
@@ -794,6 +808,8 @@ class GRPOTimingEstimatorExperimental(TimingEstimatorExperimental):
             final_time (float): The wall time of the sample run, without checkpoint saves.
             total_steps (int): The number of steps in the sample run.
             save_times (list[float]): The checkpoint saves' durations (save_checkpoint_s).
+            export_s (float): The post-training adapter exports' total time (recorded with the
+                                wall time; 0 if not recorded), taken out of the warmup.
         """
         step_times, save_times = {}, []
         with open(file_path, 'r') as f:
@@ -810,9 +826,13 @@ class GRPOTimingEstimatorExperimental(TimingEstimatorExperimental):
         steps_time = sum(step_times.values())
 
         timing_path = file_path + '.timing.json'
+        export_s = 0.0
         if os.path.exists(timing_path):
             with open(timing_path) as f:
-                final_time = max(json.load(f)['wall_time_s'] - sum(save_times), steps_time)
+                timing = json.load(f)
+            outside = timing['wall_time_s'] - sum(save_times) - steps_time  # set-up and exports
+            export_s = min(float(timing.get('adapter_export_s') or 0.0), max(outside, 0.0))
+            final_time = max(timing['wall_time_s'] - sum(save_times) - export_s, steps_time)
         else:
             final_time = steps_time
         warmup_time = final_time - steps_time
@@ -821,7 +841,7 @@ class GRPOTimingEstimatorExperimental(TimingEstimatorExperimental):
         times = [step_times[step] for step in sorted(step_times)]
         if len(times) > 1:
             warmup_time += max(times[0] - sum(times[1:]) / len(times[1:]), 0.0)
-        return warmup_time, final_time, len(step_times), save_times
+        return warmup_time, final_time, len(step_times), save_times, export_s
 
 
 def time_estimate_grpo(model_path: str,
