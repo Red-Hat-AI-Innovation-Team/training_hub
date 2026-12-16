@@ -16,7 +16,8 @@ from training_hub.algorithms import lora_grpo_verl
 from training_hub.algorithms import verl_gym_reward as gym
 from training_hub.algorithms.lora_grpo_verl import VeRLLoRAGRPOBackend
 
-GYM_PARAMS = ("reward_type", "gym_url", "gym_timeout", "gym_max_concurrency")
+GYM_PARAMS = ("reward_type", "gym_url", "gym_timeout", "gym_max_concurrency",
+              "gym_protocol", "max_turns", "gym_tool_format", "max_tool_response_length")
 
 XLAM_ROW = {
     "responses_create_params": {
@@ -347,9 +348,12 @@ def test_entry_points_forward_gym_params(monkeypatch, entry):
     getattr(lg, entry)(
         model_path="m", ckpt_output_dir="o", data_path="d.jsonl",
         reward_type="gym", gym_url="http://g", gym_timeout=5.0, gym_max_concurrency=3,
+        gym_protocol="session", max_turns=4, gym_tool_format="qwen3_coder", max_tool_response_length=99,
     )
     assert {k: captured[k] for k in GYM_PARAMS} == {
         "reward_type": "gym", "gym_url": "http://g", "gym_timeout": 5.0, "gym_max_concurrency": 3,
+        "gym_protocol": "session", "max_turns": 4, "gym_tool_format": "qwen3_coder",
+        "max_tool_response_length": 99,
     }
     assert captured["lora_r"] == (0 if entry == "grpo" else 16)
 
@@ -382,3 +386,87 @@ def test_art_backend_rejects_gym():
 
     with pytest.raises(ValueError, match="verl backend"):
         ARTLoRAGRPOBackend().execute_training({"reward_type": "gym", "ckpt_output_dir": "x"})
+
+
+# ---------------------------------------------------------------------------
+# Multi-turn wiring (gym_protocol="session") and agent-loop registration
+# ---------------------------------------------------------------------------
+
+
+def test_prepare_session_data_routes_rows_to_gym_agent(tmp_path):
+    data = _write_jsonl(tmp_path / "gym.jsonl", [XLAM_ROW, XLAM_ROW])
+    train, _ = lora_grpo_verl._prepare_verl_data(
+        data_path=data, output_dir=str(tmp_path / "out"), n_train=1, n_val=1,
+        reward_type="gym", gym_protocol="session",
+    )
+    df = pd.read_parquet(train)
+    assert list(df["agent_name"]) == ["gym_agent"]
+    prompt = list(df.iloc[0]["prompt"])
+    # The agent loop passes tools to the chat template, so they are not pasted into the prompt.
+    assert prompt[0]["content"] == "You can call functions."
+    assert json.loads(df.iloc[0]["extra_info"]["gym_row"]) == XLAM_ROW
+
+
+def test_single_turn_data_has_no_agent_name(tmp_path):
+    data = _write_jsonl(tmp_path / "gym.jsonl", [TEXT_ROW])
+    train, _ = lora_grpo_verl._prepare_verl_data(
+        data_path=data, output_dir=str(tmp_path / "out"), reward_type="gym",
+    )
+    assert "agent_name" not in pd.read_parquet(train).columns
+
+
+@pytest.mark.parametrize("lora_r", [16, 0])
+def test_session_protocol_registers_gym_agent(tmp_path, monkeypatch, lora_r):
+    cmd = _verl_cmd(
+        tmp_path, monkeypatch, lora_r=lora_r, reward_type="gym", gym_url="http://gym:8000",
+        gym_protocol="session", max_turns=5, gym_tool_format="qwen3_coder",
+        max_tool_response_length=1000, gym_timeout=60,
+    )
+    out = tmp_path / "out"
+    config_path = out / "verl_agent_loops.yaml"
+    assert f"actor_rollout_ref.rollout.agent.agent_loop_config_path={config_path}" in cmd
+    (entry,) = json.loads(config_path.read_text())
+    assert entry == {
+        "name": "gym_agent", "_target_": "verl_gym_agent.GymAgentLoop",
+        "gym_url": "http://gym:8000", "gym_timeout": 60,
+    }
+    for module in ("verl_gym_agent.py", "verl_gym_reward.py"):
+        assert (out / module).is_file()
+    prefix = "actor_rollout_ref.rollout.multi_turn"
+    for override in (f"{prefix}.enable=True", f"{prefix}.format=qwen3_coder",
+                     f"{prefix}.max_assistant_turns=5", f"{prefix}.max_tool_response_length=1000",
+                     f"{prefix}.max_parallel_calls=8"):
+        assert override in cmd
+    # compute_score stays configured as a fallback; the agent sets reward_score itself.
+    assert "reward.custom_reward_function.name=compute_score" in cmd
+
+
+def test_session_protocol_defaults(tmp_path, monkeypatch):
+    cmd = _verl_cmd(tmp_path, monkeypatch, reward_type="gym", gym_url="http://g", gym_protocol="session")
+    prefix = "actor_rollout_ref.rollout.multi_turn"
+    assert f"{prefix}.format=hermes" in cmd
+    assert f"{prefix}.max_assistant_turns=8" in cmd
+    assert f"{prefix}.max_tool_response_length=4096" in cmd
+
+
+def test_single_turn_gym_has_no_agent_loop(tmp_path, monkeypatch):
+    cmd = _verl_cmd(tmp_path, monkeypatch, reward_type="gym", gym_url="http://g")
+    assert not any("agent_loop_config_path" in arg or "multi_turn" in arg for arg in cmd)
+
+
+def test_rejects_unknown_gym_protocol(tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match="gym_protocol"):
+        _verl_cmd(tmp_path, monkeypatch, reward_type="gym", gym_url="http://g", gym_protocol="gymnasium_v2")
+
+
+def test_tool_agent_registered_by_config_not_by_patching_verl(tmp_path, monkeypatch):
+    import verl.experimental.agent_loop as agent_loop_pkg
+
+    init_path = agent_loop_pkg.__file__
+    before = open(init_path).read()
+    config_path = lora_grpo_verl._write_agent_loop(str(tmp_path))
+    assert open(init_path).read() == before
+    assert json.loads(open(config_path).read()) == [
+        {"name": "single_turn_tool_agent", "_target_": "verl_tool_agent.SingleTurnToolAgentLoop"},
+    ]
+    assert (tmp_path / "verl_tool_agent.py").is_file()

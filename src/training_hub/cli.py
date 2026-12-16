@@ -205,6 +205,10 @@ def _define_params() -> None:
         "--gym-url": {"type": str, "help": "Base URL of a running NeMo Gym resources server (reward-type gym)"},
         "--gym-timeout": {"type": float, "help": "Per-request /verify timeout in seconds (default: 300)"},
         "--gym-max-concurrency": {"type": int, "help": "Max in-flight /verify requests per reward worker (default: 64)"},
+        "--gym-protocol": {"type": str, "help": "single_turn (default) or session (multi-turn Gym episodes)"},
+        "--max-turns": {"type": int, "help": "Max assistant turns per multi-turn Gym episode (default: 8)"},
+        "--gym-tool-format": {"type": str, "help": "Multi-turn tool-call parser: hermes (default) or qwen3_coder"},
+        "--max-tool-response-length": {"type": int, "help": "Max characters of a tool reply shown to the model (default: 4096)"},
         # GRPO hyperparameters
         "--num-iterations": {"type": int, "default": 15, "help": "GRPO training iterations (default: 15)"},
         "--group-size": {"type": int, "default": 8, "help": "Rollouts per task (default: 8)"},
@@ -258,6 +262,10 @@ def _define_params() -> None:
         "--gym-url": {"type": str, "help": "Base URL of a running NeMo Gym resources server (reward-type gym)"},
         "--gym-timeout": {"type": float, "help": "Per-request /verify timeout in seconds (default: 300)"},
         "--gym-max-concurrency": {"type": int, "help": "Max in-flight /verify requests per reward worker (default: 64)"},
+        "--gym-protocol": {"type": str, "help": "single_turn (default) or session (multi-turn Gym episodes)"},
+        "--max-turns": {"type": int, "help": "Max assistant turns per multi-turn Gym episode (default: 8)"},
+        "--gym-tool-format": {"type": str, "help": "Multi-turn tool-call parser: hermes (default) or qwen3_coder"},
+        "--max-tool-response-length": {"type": int, "help": "Max characters of a tool reply shown to the model (default: 4096)"},
         # GRPO hyperparameters
         "--num-iterations": {"type": int, "default": 15, "help": "GRPO training iterations (default: 15)"},
         "--group-size": {"type": int, "default": 8, "help": "Rollouts per prompt (default: 8)"},

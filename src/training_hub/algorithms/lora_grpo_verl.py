@@ -55,6 +55,7 @@ def _prepare_verl_data(
     reward_type: str = "tool_call",
     system_prompt: Optional[str] = None,
     data_source: Optional[str] = None,
+    gym_protocol: str = "single_turn",
 ) -> tuple[str, str]:
     """Convert training data to verl's expected Parquet format.
 
@@ -86,6 +87,7 @@ def _prepare_verl_data(
             data_path, train_path, val_path,
             n_train=n_train, n_val=n_val,
             system_prompt=system_prompt, data_source=data_source or "gym",
+            gym_protocol=gym_protocol,
         )
 
     if reward_type == "custom":
@@ -248,6 +250,10 @@ def _prepare_generic_data(
     return train_path, val_path
 
 
+GYM_PROTOCOLS = ("single_turn", "session")
+GYM_AGENT_NAME = "gym_agent"
+TOOL_AGENT_NAME = "single_turn_tool_agent"
+
 _GYM_TOOLS_INSTRUCTION = (
     "\n\nYou have access to the following tools. To call a tool, respond with one "
     "<tool_call></tool_call> block per call, each containing a JSON object: "
@@ -277,13 +283,16 @@ def _gym_content_to_text(content: Any, row_index: int) -> str:
     return "".join(texts)
 
 
-def _gym_row_to_prompt(row: dict, row_index: int, system_prompt: Optional[str]) -> list[dict]:
+def _gym_row_to_prompt(
+    row: dict, row_index: int, system_prompt: Optional[str], embed_tools: bool = True,
+) -> list[dict]:
     """Build the chat prompt the policy sees from a NeMo Gym row.
 
     ``responses_create_params.input`` (a string or a list of message items) becomes the
-    messages; ``developer`` maps to ``system``. Tool schemas from
-    ``responses_create_params.tools`` are described in the system prompt (the verl backend
-    runs verl's single-turn agent loop, which does not pass tools to the chat template).
+    messages; ``developer`` maps to ``system``. With ``embed_tools`` (single-turn), tool
+    schemas from ``responses_create_params.tools`` are described in the system prompt, since
+    verl's single-turn agent loop does not pass tools to the chat template. The multi-turn
+    gym agent passes them to the chat template itself, so it uses ``embed_tools=False``.
     """
     params = row.get("responses_create_params")
     if not isinstance(params, dict) or "input" not in params:
@@ -311,7 +320,7 @@ def _gym_row_to_prompt(row: dict, row_index: int, system_prompt: Optional[str]) 
     if system_prompt and not any(m["role"] == "system" for m in messages):
         messages.insert(0, {"role": "system", "content": system_prompt})
 
-    tools = responses_tools_to_chat(params.get("tools") or [])
+    tools = responses_tools_to_chat(params.get("tools") or []) if embed_tools else []
     if tools:
         instruction = _GYM_TOOLS_INSTRUCTION.format(
             tools=json.dumps([t["function"] for t in tools], indent=2)
@@ -331,6 +340,7 @@ def _prepare_gym_data(
     n_val: int = 500,
     system_prompt: Optional[str] = None,
     data_source: str = "gym",
+    gym_protocol: str = "single_turn",
 ) -> tuple[str, str]:
     """Prepare NeMo Gym JSONL rows for verl GRPO scored by a Gym server's ``/verify``.
 
@@ -340,9 +350,13 @@ def _prepare_gym_data(
     full row is kept as a JSON string in ``extra_info["gym_row"]`` (a string, because rows
     of one verifier can have heterogeneous nested fields that Parquet can't type) and sent
     back unchanged with the response.
+
+    With ``gym_protocol="session"`` each row also gets ``agent_name="gym_agent"`` so verl runs
+    the multi-turn gym agent loop for it.
     """
     if not data_path.endswith((".json", ".jsonl")):
         raise ValueError(f"reward_type='gym' needs a local Gym JSONL file, got {data_path!r}")
+    multi_turn = gym_protocol != "single_turn"
     with open(data_path) as f:
         if data_path.endswith(".json"):
             raw = json.load(f)
@@ -352,12 +366,15 @@ def _prepare_gym_data(
     def build_rows(data, offset):
         rows = []
         for i, row in enumerate(data, start=offset):
-            rows.append({
+            record = {
                 "data_source": data_source,
-                "prompt": _gym_row_to_prompt(row, i, system_prompt),
+                "prompt": _gym_row_to_prompt(row, i, system_prompt, embed_tools=not multi_turn),
                 "reward_model": {"style": "rule", "ground_truth": ""},
                 "extra_info": {"index": i, "gym_row": json.dumps(row)},
-            })
+            }
+            if multi_turn:
+                record["agent_name"] = GYM_AGENT_NAME
+            rows.append(record)
         return rows
 
     train_rows = build_rows(raw[:n_train], 0)
@@ -380,6 +397,48 @@ def _write_gym_reward_function(output_dir: str) -> str:
     dst = os.path.join(output_dir, "verl_gym_reward.py")
     shutil.copy2(src, dst)
     return dst
+
+
+def _write_agent_loop_config(output_dir: str, entries: list[dict]) -> str:
+    """Write verl's agent-loop registry file (``rollout.agent.agent_loop_config_path``).
+
+    Each entry is ``{"name": <agent_name>, "_target_": <module.Class>, **init_kwargs}``; verl
+    instantiates the class with hydra for every row whose ``agent_name`` matches. The
+    modules live in ``output_dir``, which the verl subprocess has on ``PYTHONPATH``. (JSON is
+    valid YAML, so OmegaConf.load reads it.)
+    """
+    path = os.path.join(output_dir, "verl_agent_loops.yaml")
+    with open(path, "w") as f:
+        json.dump(entries, f, indent=2)
+    return path
+
+
+def _write_gym_agent_loop(output_dir: str, algorithm_params: Dict[str, Any]) -> str:
+    """Copy the multi-turn gym agent next to the run and register it as ``gym_agent``."""
+    for module in ("verl_gym_agent.py", "verl_gym_reward.py"):
+        shutil.copy2(os.path.join(os.path.dirname(__file__), module), os.path.join(output_dir, module))
+    entry = {
+        "name": GYM_AGENT_NAME,
+        "_target_": "verl_gym_agent.GymAgentLoop",
+        "gym_url": algorithm_params["gym_url"],
+    }
+    for key in ("gym_timeout", "gym_max_concurrency", "gym_strip_thinking", "gym_max_failure_rate"):
+        if algorithm_params.get(key) is not None:
+            entry[key] = algorithm_params[key]
+    return _write_agent_loop_config(output_dir, [entry])
+
+
+def _gym_multi_turn_overrides(agent_loop_config: str, algorithm_params: Dict[str, Any]) -> list[str]:
+    """verl multi-turn settings for the gym agent loop."""
+    prefix = "actor_rollout_ref.rollout.multi_turn"
+    return [
+        f"actor_rollout_ref.rollout.agent.agent_loop_config_path={agent_loop_config}",
+        f"{prefix}.enable=True",
+        f"{prefix}.format={algorithm_params.get('gym_tool_format') or 'hermes'}",
+        f"{prefix}.max_assistant_turns={int(algorithm_params.get('max_turns') or 8)}",
+        f"{prefix}.max_parallel_calls={int(algorithm_params.get('max_parallel_calls') or 8)}",
+        f"{prefix}.max_tool_response_length={int(algorithm_params.get('max_tool_response_length') or 4096)}",
+    ]
 
 
 def _check_gym_server(gym_url: str, timeout: float = 10.0) -> None:
@@ -845,41 +904,22 @@ def _normalize(args):
 
 
 def _write_agent_loop(output_dir: str) -> str:
-    """Write a single-turn tool-calling agent loop for verl.
+    """Register the single-turn tool-calling agent loop for verl.
 
     verl's default SingleTurnAgentLoop doesn't pass tools to the chat template.
     This custom agent loop passes tools from the dataset's tools_kwargs field,
-    enabling models like Qwen3 to generate structured tool calls.
+    enabling models like Qwen3 to generate structured tool calls. It is registered
+    through verl's agent-loop config file (no patching of the installed verl package);
+    rows opt in with ``agent_name="single_turn_tool_agent"``.
 
     Returns:
-        Path to the agent loop module in output_dir.
+        Path to the agent-loop config file in output_dir.
     """
-    # Copy the agent loop module to the output dir
     src = os.path.join(os.path.dirname(__file__), "verl_tool_agent.py")
-    dst = os.path.join(output_dir, "verl_tool_agent.py")
-    shutil.copy2(src, dst)
-
-    # Try to install it into verl's agent_loop directory so Ray workers can
-    # import it. This may fail on read-only container filesystems (e.g., KubeRay
-    # custom images), which is fine — the module is still available via PYTHONPATH.
-    try:
-        import verl.experimental.agent_loop as agent_loop_pkg
-        agent_loop_dir = os.path.dirname(agent_loop_pkg.__file__)
-        installed_path = os.path.join(agent_loop_dir, "verl_tool_agent.py")
-        shutil.copy2(src, installed_path)
-
-        # Patch the __init__.py to import it
-        init_path = os.path.join(agent_loop_dir, "__init__.py")
-        with open(init_path, "r") as f:
-            init_content = f.read()
-        if "verl_tool_agent" not in init_content:
-            with open(init_path, "a") as f:
-                f.write("\nfrom .verl_tool_agent import SingleTurnToolAgentLoop\n")
-                f.write("_ = [*_, SingleTurnToolAgentLoop]\n")
-    except (PermissionError, OSError) as e:
-        logger.warning("Could not install agent loop into verl package dir: %s", e)
-
-    return dst
+    shutil.copy2(src, os.path.join(output_dir, "verl_tool_agent.py"))
+    return _write_agent_loop_config(
+        output_dir, [{"name": TOOL_AGENT_NAME, "_target_": "verl_tool_agent.SingleTurnToolAgentLoop"}],
+    )
 
 
 def _load_lora_state_dict(merger, actor_dir: str) -> dict:
@@ -1083,7 +1123,12 @@ class VeRLLoRAGRPOBackend(Backend):
             gym_url = algorithm_params.get("gym_url")
             if not gym_url:
                 raise ValueError("reward_type='gym' needs gym_url, the base URL of a running NeMo Gym resources server")
+            gym_protocol = algorithm_params.get("gym_protocol") or "single_turn"
+            if gym_protocol not in GYM_PROTOCOLS:
+                raise ValueError(f"gym_protocol must be one of {GYM_PROTOCOLS}, got {gym_protocol!r}")
             _check_gym_server(gym_url)
+        else:
+            gym_protocol = "single_turn"
 
         data_dir = os.path.join(ckpt_output_dir, "verl_data")
         train_path, val_path = _prepare_verl_data(
@@ -1095,19 +1140,23 @@ class VeRLLoRAGRPOBackend(Backend):
             reward_type=reward_type,
             system_prompt=algorithm_params.get("system_prompt"),
             data_source=algorithm_params.get("data_source"),
+            gym_protocol=gym_protocol,
         )
 
         # Write reward function (and agent loop for tool_call mode)
         reward_fn = algorithm_params.get("reward_fn")
+        agent_loop_config = None
         if reward_fn is not None:
             reward_path = _write_custom_reward_function(reward_fn, ckpt_output_dir)
         elif reward_type == "tool_call":
             reward_path = _write_reward_function(ckpt_output_dir)
-            _write_agent_loop(ckpt_output_dir)
+            agent_loop_config = _write_agent_loop(ckpt_output_dir)
         elif reward_type == "math":
             reward_path = _write_math_reward_function(ckpt_output_dir)
         elif reward_type == "gym":
             reward_path = _write_gym_reward_function(ckpt_output_dir)
+            if gym_protocol != "single_turn":
+                agent_loop_config = _write_gym_agent_loop(ckpt_output_dir, algorithm_params)
         else:
             reward_path = None
 
@@ -1274,7 +1323,13 @@ class VeRLLoRAGRPOBackend(Backend):
                 "reward.custom_reward_function.name=math_compute_score",
             ])
         elif reward_type == "gym":
+            # Single-turn: compute_score posts to /verify. Multi-turn: the gym agent loop sets
+            # reward_score itself and verl skips compute_score (kept configured as a fallback).
             cmd.extend(_gym_reward_overrides(reward_path, algorithm_params))
+            if gym_protocol != "single_turn":
+                cmd.extend(_gym_multi_turn_overrides(agent_loop_config, algorithm_params))
+        if agent_loop_config is not None and reward_type == "tool_call":
+            cmd.append(f"actor_rollout_ref.rollout.agent.agent_loop_config_path={agent_loop_config}")
 
         # Experiment tracking (with env var fallbacks, matching other algorithms)
         loggers = ["console"]

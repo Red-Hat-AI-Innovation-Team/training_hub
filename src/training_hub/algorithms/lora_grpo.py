@@ -1602,6 +1602,10 @@ class LoRAGRPOAlgorithm(Algorithm):
         gym_url: Optional[str] = None,
         gym_timeout: Optional[float] = None,
         gym_max_concurrency: Optional[int] = None,
+        gym_protocol: Optional[str] = None,
+        max_turns: Optional[int] = None,
+        gym_tool_format: Optional[str] = None,
+        max_tool_response_length: Optional[int] = None,
         # GRPO hyperparameters
         num_iterations: Optional[int] = None,
         group_size: Optional[int] = None,
@@ -1676,6 +1680,13 @@ class LoRAGRPOAlgorithm(Algorithm):
                 gym_url: Base URL of the NeMo Gym resources server (reward_type='gym').
                 gym_timeout: Per-request /verify timeout in seconds (default: 300).
                 gym_max_concurrency: Max in-flight /verify requests per reward worker (default: 64).
+                gym_protocol: 'single_turn' (default) or 'session' (multi-turn: tools run on
+                    the Gym server, /verify scores the episode).
+                max_turns: Max assistant turns per multi-turn episode (default: 8).
+                gym_tool_format: verl tool-call parser for multi-turn: 'hermes' (default) or
+                    'qwen3_coder' (Qwen3.5 / Qwen3-Coder XML tool calls).
+                max_tool_response_length: Max characters of a tool reply shown to the model
+                    (default: 4096).
 
             GRPO Hyperparameters:
                 num_iterations: Number of GRPO training iterations (default: 15).
@@ -1733,6 +1744,10 @@ class LoRAGRPOAlgorithm(Algorithm):
             "gym_url": gym_url,
             "gym_timeout": gym_timeout,
             "gym_max_concurrency": gym_max_concurrency,
+            "gym_protocol": gym_protocol,
+            "max_turns": max_turns,
+            "gym_tool_format": gym_tool_format,
+            "max_tool_response_length": max_tool_response_length,
             "num_iterations": num_iterations,
             "group_size": group_size,
             "prompt_batch_size": prompt_batch_size,
@@ -1793,6 +1808,10 @@ class LoRAGRPOAlgorithm(Algorithm):
             "gym_url": str,
             "gym_timeout": float,
             "gym_max_concurrency": int,
+            "gym_protocol": str,
+            "max_turns": int,
+            "gym_tool_format": str,
+            "max_tool_response_length": int,
             # GRPO hyperparameters
             "num_iterations": int,
             "group_size": int,
@@ -1859,6 +1878,10 @@ def lora_grpo(
     gym_url: Optional[str] = None,
     gym_timeout: Optional[float] = None,
     gym_max_concurrency: Optional[int] = None,
+    gym_protocol: Optional[str] = None,
+    max_turns: Optional[int] = None,
+    gym_tool_format: Optional[str] = None,
+    max_tool_response_length: Optional[int] = None,
     # GRPO hyperparameters
     num_iterations: int = 15,
     group_size: int = 8,
@@ -1934,6 +1957,15 @@ def lora_grpo(
         gym_timeout: Per-request /verify timeout in seconds (default: 300).
         gym_max_concurrency: Max in-flight /verify requests per verl reward worker
             (default: 64).
+        gym_protocol: 'single_turn' (default): one answer per prompt, scored by /verify.
+            'session': multi-turn episodes; the policy's tool calls run on the Gym server
+            (/seed_session, /<tool>) and /verify scores the whole episode. max_tokens is then
+            the budget for the whole episode (model and tool tokens).
+        max_turns: Max assistant turns per multi-turn episode (default: 8).
+        gym_tool_format: verl tool-call parser for multi-turn episodes: 'hermes' (default)
+            or 'qwen3_coder' (Qwen3.5 / Qwen3-Coder XML tool calls).
+        max_tool_response_length: Max characters of each tool reply shown to the model in
+            multi-turn episodes (default: 4096); /verify still gets the full reply.
 
         num_iterations: GRPO training iterations (default: 15).
         group_size: Rollouts per task for advantage estimation (default: 8).
@@ -2040,6 +2072,10 @@ def lora_grpo(
         gym_url=gym_url,
         gym_timeout=gym_timeout,
         gym_max_concurrency=gym_max_concurrency,
+        gym_protocol=gym_protocol,
+        max_turns=max_turns,
+        gym_tool_format=gym_tool_format,
+        max_tool_response_length=max_tool_response_length,
         num_iterations=num_iterations,
         group_size=group_size,
         prompt_batch_size=prompt_batch_size,
@@ -2085,6 +2121,10 @@ def grpo(
     gym_url: Optional[str] = None,
     gym_timeout: Optional[float] = None,
     gym_max_concurrency: Optional[int] = None,
+    gym_protocol: Optional[str] = None,
+    max_turns: Optional[int] = None,
+    gym_tool_format: Optional[str] = None,
+    max_tool_response_length: Optional[int] = None,
     # GRPO hyperparameters
     num_iterations: int = 15,
     group_size: int = 8,
@@ -2141,6 +2181,15 @@ def grpo(
         gym_timeout: Per-request /verify timeout in seconds (default: 300).
         gym_max_concurrency: Max in-flight /verify requests per verl reward worker
             (default: 64).
+        gym_protocol: 'single_turn' (default): one answer per prompt, scored by /verify.
+            'session': multi-turn episodes; the policy's tool calls run on the Gym server
+            (/seed_session, /<tool>) and /verify scores the whole episode. max_tokens is then
+            the budget for the whole episode (model and tool tokens).
+        max_turns: Max assistant turns per multi-turn episode (default: 8).
+        gym_tool_format: verl tool-call parser for multi-turn episodes: 'hermes' (default)
+            or 'qwen3_coder' (Qwen3.5 / Qwen3-Coder XML tool calls).
+        max_tool_response_length: Max characters of each tool reply shown to the model in
+            multi-turn episodes (default: 4096); /verify still gets the full reply.
 
         num_iterations: GRPO training epochs (default: 15).
         group_size: Rollouts per prompt for advantage estimation (default: 8).
@@ -2211,6 +2260,10 @@ def grpo(
         gym_url=gym_url,
         gym_timeout=gym_timeout,
         gym_max_concurrency=gym_max_concurrency,
+        gym_protocol=gym_protocol,
+        max_turns=max_turns,
+        gym_tool_format=gym_tool_format,
+        max_tool_response_length=max_tool_response_length,
         num_iterations=num_iterations,
         group_size=group_size,
         prompt_batch_size=prompt_batch_size,
