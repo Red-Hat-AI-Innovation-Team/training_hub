@@ -1615,6 +1615,8 @@ class GRPOEstimator(BasicEstimator):
                          get_peft_model_state_dict on the whole model. That FSDP1 state_dict()
                          makes a sharded fp32 copy of every entry: the state_dict / num_gpus
                          (Mistral-7B, 2 GPUs: 13.4 GiB measured, 13.5 predicted).
+                         Upstream fix (open): https://github.com/verl-project/verl/pull/8673;
+                         it would bound the sync to one FSDP unit at a time (revisit this term).
                          Full GRPO: state_dict() makes the same sharded fp32 copies; then each
                          entry is gathered in full (with more than one GPU) and copied into the
                          transfer bucket, which is held for the whole sync. Llama-3.2-1B, 2 GPUs:

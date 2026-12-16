@@ -864,6 +864,12 @@ def time_estimate_grpo(model_path: str,
     num_epochs is the full run's num_iterations; other lora_grpo kwargs (max_tokens,
     max_prompt_length, reward_fn, gpu_memory_utilization, ...) are passed through and should
     match the full run.
+
+    The sample run's start-up counts as warmup paid once per run. The first estimate on a new
+    machine also pays one-time costs that the full run then reuses (vLLM's torch.compile cache,
+    the model download or page cache), so it can overstate short runs (about 2x for a
+    5-minute run on verl 0.10); re-running it with warm caches removes that. Hour-long runs are
+    barely affected.
     """
 
     estimator = GRPOTimingEstimatorExperimental(model_path=model_path,
