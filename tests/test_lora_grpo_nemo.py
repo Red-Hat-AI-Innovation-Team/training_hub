@@ -1,0 +1,488 @@
+"""Tests for the NeMo RL + NeMo Gym backend (config, data, command, metrics; NeMo RL never runs)."""
+
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+
+from training_hub.algorithms import lora_grpo_nemo
+from training_hub.algorithms.lora_grpo import grpo, lora_grpo
+from training_hub.algorithms.lora_grpo_nemo import (
+    GYM_TRAINING_MODEL_CONFIG,
+    NEMO_RL_BASE_CONFIG,
+    NEMO_RL_ENTRYPOINT,
+    NEMO_RL_GYM_DIR,
+    NeMoRLGymGRPOBackend,
+)
+
+WORKPLACE = "resources_servers/workplace_assistant/configs/workplace_assistant.yaml"
+
+# Trimmed from Gym 0.7.0's workplace_assistant.yaml: the parts the backend reads
+WORKPLACE_YAML = """\
+workplace_assistant_simple_agent:
+  responses_api_agents:
+    simple_agent:
+      entrypoint: app.py
+      datasets:
+        - name: train
+          type: train
+          jsonl_fpath: resources_servers/workplace_assistant/data/train.jsonl
+          huggingface_identifier:
+            repo_id: nvidia/Nemotron-RL-agent-workplace_assistant
+            artifact_fpath: train.jsonl
+        - name: validation
+          type: validation
+          jsonl_fpath: resources_servers/workplace_assistant/data/validation.jsonl
+          huggingface_identifier:
+            repo_id: nvidia/Nemotron-RL-agent-workplace_assistant
+            artifact_fpath: validation.jsonl
+        - name: example
+          type: example
+          jsonl_fpath: resources_servers/workplace_assistant/data/example.jsonl
+"""
+
+PRIVATE_YAML = """\
+private_agent:
+  responses_api_agents:
+    simple_agent:
+      datasets:
+        - name: train
+          type: train
+          jsonl_fpath: resources_servers/private_env/data/train.jsonl
+"""
+
+STEP_LOG = """\
+========================= Step 1/4 =========================
+▶ Generating responses for batch of size 8...
+
+📊 Training Results:
+  • Loss: 0.0123
+  • Generation KL Error: 0.0010
+  • Avg Reward: 0.2500
+  • Mean Generation Length: 311.5000
+
+⏱️  Timing:
+  • Total step time: 21.37s
+  • generation: 12.00s (56.2%)
+========================= Step 2/4 =========================
+📊 Training Results:
+  • Loss: -0.0040
+  • Avg Reward: 0.3750
+  • Mean Generation Length: 290.0000
+  • Total step time: 19.80s
+"""
+
+
+def _make_nemo_rl_root(root: Path, gym_version=(0, 7, 0)) -> Path:
+    """A directory shaped like a NeMo RL checkout, as far as the backend looks."""
+    (root / NEMO_RL_ENTRYPOINT).parent.mkdir(parents=True)
+    (root / NEMO_RL_ENTRYPOINT).write_text("")
+    (root / NEMO_RL_BASE_CONFIG).parent.mkdir(parents=True)
+    (root / NEMO_RL_BASE_CONFIG).write_text("grpo: {}\n")
+    gym = root / NEMO_RL_GYM_DIR
+    info = gym / "nemo_gym" / "package_info.py"
+    info.parent.mkdir(parents=True)
+    major, minor, patch = gym_version
+    info.write_text(f'MAJOR = {major}\nMINOR = {minor}\nPATCH = {patch}\nPRE_RELEASE = ""\n')
+    for env, text in (("workplace_assistant", WORKPLACE_YAML), ("private_env", PRIVATE_YAML)):
+        config = gym / "resources_servers" / env / "configs" / f"{env}.yaml"
+        config.parent.mkdir(parents=True)
+        config.write_text(text)
+    return root
+
+
+def _write_gym_jsonl(path: Path, n_rows: int) -> Path:
+    row = {
+        "id": 0,
+        "responses_create_params": {"input": [{"role": "user", "content": "hi"}]},
+        "environment_name": "workplace_assistant_environment_server",
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(row) + "\n" for _ in range(n_rows)))
+    return path
+
+
+class _FakeProc:
+    def __init__(self, stdout: str, returncode: int = 0):
+        self.stdout = iter(stdout.splitlines(keepends=True))
+        self.returncode = returncode
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+
+@pytest.fixture
+def setup(tmp_path, monkeypatch):
+    """A fake NeMo RL root, Gym data and a Popen stub that records the launch."""
+    root = _make_nemo_rl_root(tmp_path / "RL")
+    data_dir = tmp_path / "data"
+    _write_gym_jsonl(data_dir / "train.jsonl", 32)
+    _write_gym_jsonl(data_dir / "validation.jsonl", 8)
+    for var in ("WANDB_PROJECT", "MLFLOW_TRACKING_URI", "MLFLOW_EXPERIMENT_NAME", "MLFLOW_RUN_NAME"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("NEMO_RL_ROOT", str(root))
+    monkeypatch.setenv("NEMO_RL_PYTHON", "/fake/nemo_rl/bin/python")
+
+    launches = []
+
+    def fake_popen(cmd, **kwargs):
+        launches.append({"cmd": cmd, **kwargs})
+        return _FakeProc(STEP_LOG)
+
+    monkeypatch.setattr(lora_grpo_nemo.subprocess, "Popen", fake_popen)
+    return {"root": root, "gym": root / NEMO_RL_GYM_DIR, "data_dir": data_dir,
+            "out": tmp_path / "out", "launches": launches}
+
+
+def _params(setup, **overrides):
+    return {
+        "model_path": "Qwen/Qwen3-1.7B",
+        "ckpt_output_dir": str(setup["out"]),
+        "gym_env": "workplace_assistant",
+        "data_path": str(setup["data_dir"]),
+        "prompt_batch_size": 4,
+        "group_size": 2,
+        "num_iterations": 2,
+        **overrides,
+    }
+
+
+def _config(setup) -> dict:
+    return yaml.safe_load((setup["out"] / "nemo_rl_config.yaml").read_text())
+
+
+def _run(setup, **overrides) -> dict:
+    NeMoRLGymGRPOBackend().execute_training(_params(setup, **overrides))
+    return _config(setup)
+
+
+def _vllm_model(config) -> dict:
+    return config["env"]["nemo_gym"]["policy_model"]["responses_api_models"]["vllm_model"]
+
+
+def _chat_kwargs(config) -> dict:
+    return config["policy"]["generation"]["vllm_cfg"]["http_server_serving_chat_kwargs"]
+
+
+# --- config mapping ---------------------------------------------------------
+
+def test_config_maps_training_hub_params(setup):
+    config = _run(setup, lora_r=32, lora_alpha=64, n_gpus=2, learning_rate=3e-6, max_tokens=1024,
+                  max_prompt_length=4096, tensor_parallel_size=2, micro_batch_size=2,
+                  max_grad_norm=0.5, gpu_memory_utilization=0.4)
+
+    assert config["defaults"] == str(setup["root"] / NEMO_RL_BASE_CONFIG)
+    assert config["grpo"]["num_prompts_per_step"] == 4
+    assert config["grpo"]["num_generations_per_prompt"] == 2
+    assert config["grpo"]["max_num_epochs"] == 2
+    assert config["grpo"]["max_num_steps"] == 16  # 32 rows / 4 per step * 2 epochs
+    assert config["grpo"]["max_val_samples"] is None
+    policy = config["policy"]
+    assert policy["model_name"] == "Qwen/Qwen3-1.7B"
+    assert policy["train_global_batch_size"] == 8
+    assert policy["train_micro_batch_size"] == 2
+    assert policy["max_grad_norm"] == 0.5
+    assert policy["max_total_sequence_length"] == 4096 + 1024
+    assert policy["generation"]["max_new_tokens"] == 1024
+    assert policy["generation"]["vllm_cfg"]["tensor_parallel_size"] == 2
+    assert policy["generation"]["vllm_cfg"]["gpu_memory_utilization"] == 0.4
+    assert policy["optimizer"]["kwargs"]["lr"] == 3e-6
+    assert config["cluster"] == {"gpus_per_node": 2, "num_nodes": 1}
+
+
+def test_max_steps_overrides_epochs(setup):
+    assert _run(setup, max_steps=3)["grpo"]["max_num_steps"] == 3
+
+
+def test_lora_targets_all_linear_except_lm_head_by_default(setup):
+    lora = _run(setup, lora_r=8)["policy"]["automodel_cfg"]["lora_cfg"]
+    assert lora == {"enabled": True, "dim": 8, "alpha": 8, "match_all_linear": False,
+                    "target_modules": [], "exclude_modules": ["lm_head", "*.lm_head"]}
+
+    lora = _run(setup, lora_r=8, target_modules=["q_proj", "v_proj"])["policy"]["automodel_cfg"]["lora_cfg"]
+    assert lora["target_modules"] == ["q_proj", "v_proj"]
+    assert lora["exclude_modules"] == []
+    assert lora["match_all_linear"] is False
+
+
+def test_checkpointing(setup):
+    lora = _run(setup, lora_r=8, saves_per_epoch=4)
+    assert lora["checkpointing"]["save_period"] == 2  # 8 steps per epoch / 4
+    assert lora["checkpointing"]["keep_top_k"] == 3
+    assert lora["policy"]["automodel_cfg"]["checkpoint"]["save_consolidated"] == "false"
+
+    full = _run(setup, lora_r=0)
+    assert full["policy"]["automodel_cfg"]["lora_cfg"] == {"enabled": False}
+    # Full fine-tuning writes an HF-loadable model at the end
+    assert full["policy"]["automodel_cfg"]["checkpoint"]["save_consolidated"] == "final"
+
+
+def test_dr_grpo_skips_reference_model(setup):
+    dr = _run(setup, use_dr_grpo=True)
+    assert dr["loss_fn"]["reference_policy_kl_penalty"] == 0
+    assert dr["grpo"]["skip_reference_policy_logprobs_calculation"] is True
+    assert dr["grpo"]["normalize_rewards"] is False
+
+    std = _run(setup, use_dr_grpo=False)
+    assert std["loss_fn"]["reference_policy_kl_penalty"] == 0.01
+    assert std["grpo"]["skip_reference_policy_logprobs_calculation"] is False
+
+
+def test_mlflow_only_logging(setup):
+    config = _run(setup, mlflow_tracking_uri="http://mlflow:5000", mlflow_experiment_name="exp",
+                  wandb_project="ignored")
+    assert config["logger"]["mlflow_enabled"] is True
+    assert config["logger"]["mlflow"]["experiment_name"] == "exp"
+    assert config["logger"]["wandb_enabled"] is False
+    assert setup["launches"][-1]["env"]["MLFLOW_TRACKING_URI"] == "http://mlflow:5000"
+
+    assert _run(setup)["logger"]["mlflow_enabled"] is False
+
+
+# --- Gym environment and data -----------------------------------------------
+
+def test_gym_env_and_data_sections(setup):
+    config = _run(setup)
+
+    assert config["env"]["nemo_gym"]["config_paths"] == [GYM_TRAINING_MODEL_CONFIG, WORKPLACE]
+    assert config["env"]["_override_"] is True
+    assert config["env"]["should_use_nemo_gym"] is True
+    # Gym talks to vLLM's chat endpoint, which asserts a tokenizer
+    assert config["policy"]["generation"]["vllm_cfg"]["skip_tokenizer_init"] is False
+    assert config["data"]["_override_"] is True
+    assert config["data"]["train"]["data_path"] == str(setup["data_dir"] / "train.jsonl")
+    assert config["data"]["validation"]["data_path"] == str(setup["data_dir"] / "validation.jsonl")
+    assert config["data"]["default"]["dataset_name"] == "NemoGymDataset"
+    assert config["checkpointing"]["metric_name"] == "val:accuracy"
+    assert config["grpo"]["val_period"] == 10
+
+
+def test_gym_env_as_config_path(setup):
+    config = _run(setup, gym_env=WORKPLACE)
+    assert config["env"]["nemo_gym"]["config_paths"][1] == WORKPLACE
+
+
+def test_no_validation_disables_val(setup):
+    config = _run(setup, data_path=str(setup["data_dir"] / "train.jsonl"))
+
+    assert config["data"]["validation"] is None
+    assert config["grpo"]["val_period"] == 0
+    assert config["grpo"]["val_at_end"] is False
+    assert config["checkpointing"]["metric_name"] is None
+
+
+def test_env_data_prepared_with_gym_collate(setup, monkeypatch):
+    downloads, collates = [], []
+
+    def fake_download(repo_id, filename, dest):
+        downloads.append((repo_id, filename, dest))
+        _write_gym_jsonl(dest, 1)
+
+    def fake_run(cmd, **kwargs):
+        collates.append({"cmd": cmd, **kwargs})
+        out = Path(cmd[cmd.index("--output-dir") + 1])
+        _write_gym_jsonl(out / "train.jsonl", 32)
+        _write_gym_jsonl(out / "validation.jsonl", 8)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(lora_grpo_nemo, "_download_hf_artifact", fake_download)
+    monkeypatch.setattr(lora_grpo_nemo.subprocess, "run", fake_run)
+    # validation.jsonl is already in the Gym checkout; only train.jsonl is fetched
+    _write_gym_jsonl(setup["gym"] / "resources_servers/workplace_assistant/data/validation.jsonl", 1)
+
+    params = _params(setup)
+    del params["data_path"]
+    NeMoRLGymGRPOBackend().execute_training(params)
+    config = _config(setup)
+
+    assert downloads == [("nvidia/Nemotron-RL-agent-workplace_assistant", "train.jsonl",
+                          setup["gym"] / "resources_servers/workplace_assistant/data/train.jsonl")]
+    gym_data = setup["out"] / "gym_data"
+    assert collates[0]["cmd"] == [
+        "/fake/nemo_rl/bin/gym", "dataset", "collate",
+        "--config", str(setup["gym"] / WORKPLACE),
+        "--output-dir", str(gym_data), "--mode", "train_preparation",
+    ]
+    assert collates[0]["cwd"] == setup["gym"]
+    assert config["data"]["train"]["data_path"] == str(gym_data / "train.jsonl")
+    assert config["data"]["validation"]["data_path"] == str(gym_data / "validation.jsonl")
+
+    # Cached for the next run with the same environment
+    NeMoRLGymGRPOBackend().execute_training(params)
+    assert len(collates) == 1
+
+
+def test_env_without_public_data_needs_data_path(setup):
+    params = _params(setup, gym_env="private_env")
+    del params["data_path"]
+    with pytest.raises(ValueError, match="no public source; pass data_path"):
+        NeMoRLGymGRPOBackend().execute_training(params)
+
+
+# --- parsers and thinking ---------------------------------------------------
+
+def test_qwen3_defaults_thinking_on(setup):
+    config = _run(setup)
+    assert _chat_kwargs(config) == {"enable_auto_tools": True, "tool_parser": "hermes",
+                                    "reasoning_parser": "qwen3"}
+    assert _vllm_model(config) == {"uses_reasoning_parser": True,
+                                   "extra_body": {"chat_template_kwargs": {"enable_thinking": True}}}
+
+
+def test_thinking_off_drops_reasoning_parser(setup):
+    config = _run(setup, enable_thinking=False)
+    assert "reasoning_parser" not in _chat_kwargs(config)
+    assert _vllm_model(config)["uses_reasoning_parser"] is False
+    assert _vllm_model(config)["extra_body"]["chat_template_kwargs"]["enable_thinking"] is False
+
+
+@pytest.mark.parametrize("model, tool_parser, reasoning_parser", [
+    ("Qwen/Qwen3-Coder-30B-A3B-Instruct", "qwen3_coder", None),
+    ("Qwen/Qwen3.5-9B", "qwen3_coder", "qwen3"),
+    ("Qwen/Qwen2.5-7B-Instruct", "hermes", None),
+    ("meta-llama/Llama-3.1-8B-Instruct", "llama3_json", None),
+    ("openai/gpt-oss-20b", "openai", "openai_gptoss"),
+    ("someorg/unknown-model", "hermes", None),
+])
+def test_parsers_follow_model_family(setup, model, tool_parser, reasoning_parser):
+    kwargs = _chat_kwargs(_run(setup, model_path=model))
+    assert kwargs["tool_parser"] == tool_parser
+    assert kwargs.get("reasoning_parser") == reasoning_parser
+
+
+def test_parsers_from_local_checkpoint_model_type(setup, tmp_path):
+    ckpt = tmp_path / "my_ckpt"
+    ckpt.mkdir()
+    (ckpt / "config.json").write_text(json.dumps({"model_type": "qwen3"}))
+    kwargs = _chat_kwargs(_run(setup, model_path=str(ckpt)))
+    assert (kwargs["tool_parser"], kwargs["reasoning_parser"]) == ("hermes", "qwen3")
+
+
+def test_explicit_parsers_win(setup):
+    config = _run(setup, tool_parser="qwen3_xml", reasoning_parser="deepseek_r1")
+    assert _chat_kwargs(config)["tool_parser"] == "qwen3_xml"
+    assert _chat_kwargs(config)["reasoning_parser"] == "deepseek_r1"
+
+    off = _run(setup, reasoning_parser="")
+    assert "reasoning_parser" not in _chat_kwargs(off)
+    assert _vllm_model(off)["uses_reasoning_parser"] is False
+
+
+# --- launch and output ------------------------------------------------------
+
+def test_command_runs_nemo_rl_entrypoint_in_checkout(setup, monkeypatch):
+    monkeypatch.setenv("PYTHONPATH", "/somewhere")
+    _run(setup)
+    launch = setup["launches"][-1]
+
+    assert launch["cmd"] == ["/fake/nemo_rl/bin/python", str(setup["root"] / NEMO_RL_ENTRYPOINT),
+                             "--config", str(setup["out"] / "nemo_rl_config.yaml")]
+    assert launch["cwd"] == str(setup["root"])
+    assert "PYTHONPATH" not in launch["env"]
+
+
+def test_uv_run_is_the_default_launcher(setup, monkeypatch):
+    monkeypatch.delenv("NEMO_RL_PYTHON")
+    monkeypatch.setattr(lora_grpo_nemo.shutil, "which", lambda name: "/usr/bin/uv")
+    _run(setup)
+    assert setup["launches"][-1]["cmd"][:3] == ["/usr/bin/uv", "run", "python"]
+
+
+def test_metrics_parsed_from_nemo_rl_output(setup):
+    result = NeMoRLGymGRPOBackend().execute_training(_params(setup))
+
+    entries = [json.loads(line) for line in (setup["out"] / "training_metrics.jsonl").read_text().splitlines()]
+    assert [e["step"] for e in entries] == [1, 2]
+    assert entries[0] == {
+        "step": 1, "max_steps": 16, "loss": 0.0123, "mean_reward": 0.25,
+        "response_length_mean": 311.5, "wall_time_s": 21.37,
+    }
+    assert entries[1]["loss"] == -0.004
+    assert result["reward_history"] == [0.25, 0.375]
+    assert result["backend"] == "nemo-rl"
+    assert result["gym_env"] == "workplace_assistant"
+
+
+def test_lora_adapters_found_in_checkpoints(setup):
+    weights = setup["out"] / "checkpoints" / "step_8" / "policy" / "weights"
+    weights.mkdir(parents=True)
+    (weights / "adapter_config.json").write_text("{}")
+    (setup["out"] / "checkpoints" / "tmp_step_9").mkdir()  # unfinished save, ignored
+
+    result = NeMoRLGymGRPOBackend().execute_training(_params(setup))
+
+    assert result["step_checkpoints"] == [str(setup["out"] / "checkpoints" / "step_8")]
+    assert result["adapter_checkpoints"] == [str(weights)]
+
+
+def test_failed_run_raises(setup, monkeypatch):
+    monkeypatch.setattr(lora_grpo_nemo.subprocess, "Popen", lambda cmd, **kw: _FakeProc("boom\n", 1))
+    with pytest.raises(RuntimeError, match="exit code 1"):
+        NeMoRLGymGRPOBackend().execute_training(_params(setup))
+
+
+def test_wrong_gym_version_rejected(setup, tmp_path, monkeypatch):
+    monkeypatch.setenv("NEMO_RL_ROOT", str(_make_nemo_rl_root(tmp_path / "RL_main", gym_version=(0, 8, 0))))
+    with pytest.raises(RuntimeError, match="Gym 0.8.0"):
+        NeMoRLGymGRPOBackend().execute_training(_params(setup))
+    assert not setup["launches"]
+
+
+@pytest.mark.parametrize("params, error", [
+    ({"gym_env": None}, "gym_env is required"),
+    ({"gym_env": "no_such_env"}, "Unknown Gym environment"),
+    ({"gym_env": "configs/missing.yaml"}, "not found"),
+    ({"reward_fn": print}, "reward_fn is not supported"),
+    ({"prompt_batch_size": 64}, "larger than the training set"),
+    ({"prompt_batch_size": 3, "group_size": 3, "n_gpus": 2}, "divisible by the number of GPUs"),
+])
+def test_invalid_params_rejected(setup, params, error):
+    with pytest.raises((ValueError, RuntimeError, FileNotFoundError), match=error):
+        NeMoRLGymGRPOBackend().execute_training(_params(setup, **params))
+    assert not setup["launches"]
+
+
+def test_missing_nemo_rl_root_rejected(setup, monkeypatch):
+    monkeypatch.delenv("NEMO_RL_ROOT")
+    with pytest.raises(ValueError, match="NEMO_RL_ROOT"):
+        NeMoRLGymGRPOBackend().execute_training(_params(setup))
+
+
+def test_non_gym_data_rejected(setup, tmp_path):
+    plain = tmp_path / "plain.jsonl"
+    plain.write_text(json.dumps({"question": "q", "ground_truth": "a"}) + "\n")
+    with pytest.raises(ValueError, match="not Gym data"):
+        NeMoRLGymGRPOBackend().execute_training(_params(setup, data_path=str(plain)))
+
+
+# --- public API -------------------------------------------------------------
+
+def test_lora_grpo_and_grpo_route_to_nemo_rl(setup):
+    common = {"data_path": str(setup["data_dir"]), "prompt_batch_size": 4, "group_size": 2,
+              "num_iterations": 2}
+
+    lora_grpo("Qwen/Qwen3-1.7B", str(setup["out"]), backend="nemo-rl", gym_env="workplace_assistant",
+              lora_r=8, enable_thinking=False, tool_parser="qwen3_xml", max_steps=5,
+              micro_batch_size=2, saves_per_epoch=2, **common)
+    config = _config(setup)
+    assert config["policy"]["automodel_cfg"]["lora_cfg"]["dim"] == 8
+    assert config["policy"]["max_grad_norm"] == 0.1  # lora_grpo's default
+    assert config["policy"]["generation"]["temperature"] == 0.7
+    assert _chat_kwargs(config) == {"enable_auto_tools": True, "tool_parser": "qwen3_xml"}
+    assert config["grpo"]["max_num_steps"] == 5
+    assert config["policy"]["train_micro_batch_size"] == 2
+    assert config["checkpointing"]["save_period"] == 4
+
+    grpo("Qwen/Qwen3-1.7B", str(setup["out"]), backend="nemo-rl", gym_env="workplace_assistant",
+         max_grad_norm=0.3, val_data_path=str(setup["data_dir"] / "validation.jsonl"), **common)
+    config = _config(setup)
+    assert config["policy"]["automodel_cfg"]["lora_cfg"] == {"enabled": False}
+    assert config["policy"]["max_grad_norm"] == 0.3
+    assert _vllm_model(config)["extra_body"]["chat_template_kwargs"]["enable_thinking"] is True
+
+    with pytest.raises(ValueError, match="'verl' and 'nemo-rl'"):
+        grpo("Qwen/Qwen3-1.7B", str(setup["out"]), backend="art", **common)
+    with pytest.raises(ValueError, match="target_modules"):
+        grpo("Qwen/Qwen3-1.7B", str(setup["out"]), backend="nemo-rl", target_modules=["q_proj"], **common)

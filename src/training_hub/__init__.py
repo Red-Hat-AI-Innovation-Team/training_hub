@@ -39,6 +39,7 @@ from .algorithms.osft import OSFTAlgorithm, MiniTrainerOSFTBackend, osft
 from .algorithms.lora import lora_sft, LoRASFTAlgorithm, UnslothLoRABackend
 from .algorithms.lora_grpo import lora_grpo, grpo, LoRAGRPOAlgorithm, ARTLoRAGRPOBackend
 from .algorithms.lora_grpo_verl import VeRLLoRAGRPOBackend
+from .algorithms.lora_grpo_nemo import NeMoRLGymGRPOBackend
 from .algorithms.gepa import gepa, GEPAAlgorithm, GEPABackend, MLflowGEPABackend
 from .algorithms.embedding_sft import embedding_sft, EmbeddingSFTAlgorithm, SentenceTransformersBackend
 from .algorithms.classifier_sft import classifier_sft, ClassifierSFTAlgorithm, DecisionHeadBackend
@@ -70,6 +71,7 @@ __all__ = [
     'LoRAGRPOAlgorithm',
     'ARTLoRAGRPOBackend',
     'VeRLLoRAGRPOBackend',
+    'NeMoRLGymGRPOBackend',
     'gepa',
     'GEPAAlgorithm',
     'GEPABackend',

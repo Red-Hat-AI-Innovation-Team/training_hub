@@ -1627,6 +1627,15 @@ class LoRAGRPOAlgorithm(Algorithm):
         mlflow_tracking_uri: Optional[str] = None,
         mlflow_experiment_name: Optional[str] = None,
         mlflow_run_name: Optional[str] = None,
+        # NeMo Gym environment (nemo-rl backend)
+        gym_env: Optional[str] = None,
+        val_data_path: Optional[str] = None,
+        tool_parser: Optional[str] = None,
+        enable_thinking: Optional[bool] = None,
+        reasoning_parser: Optional[str] = None,
+        max_steps: Optional[int] = None,
+        micro_batch_size: Optional[int] = None,
+        saves_per_epoch: Optional[int] = None,
         **kwargs,
     ) -> Any:
         """Execute LoRA + GRPO training.
@@ -1697,6 +1706,19 @@ class LoRAGRPOAlgorithm(Algorithm):
                 mlflow_experiment_name: MLflow experiment name.
                 mlflow_run_name: MLflow run name.
 
+            NeMo Gym (nemo-rl backend only):
+                gym_env: Gym environment name (e.g. 'workplace_assistant') or
+                    Gym config YAML path. Required for nemo-rl; data_path defaults
+                    to the environment's own data.
+                val_data_path: Gym validation JSONL (default: from gym_env / data_path dir).
+                tool_parser: vLLM tool-call parser (default: from the model family).
+                enable_thinking: chat_template_kwargs.enable_thinking (default: True).
+                reasoning_parser: vLLM reasoning parser (default: from the model
+                    family when enable_thinking).
+                max_steps: Stop after this many steps (default: num_iterations epochs).
+                micro_batch_size: Training micro batch size per GPU (default: 1).
+                saves_per_epoch: Checkpoints per epoch (default: 1; also used by verl).
+
         Returns:
             Dict with training results including reward_history, timing, and checkpoint path.
         """
@@ -1741,6 +1763,14 @@ class LoRAGRPOAlgorithm(Algorithm):
             "mlflow_tracking_uri": mlflow_tracking_uri,
             "mlflow_experiment_name": mlflow_experiment_name,
             "mlflow_run_name": mlflow_run_name,
+            "gym_env": gym_env,
+            "val_data_path": val_data_path,
+            "tool_parser": tool_parser,
+            "enable_thinking": enable_thinking,
+            "reasoning_parser": reasoning_parser,
+            "max_steps": max_steps,
+            "micro_batch_size": micro_batch_size,
+            "saves_per_epoch": saves_per_epoch,
         }
 
         for key, value in optional_params.items():
@@ -1802,6 +1832,15 @@ class LoRAGRPOAlgorithm(Algorithm):
             "mlflow_tracking_uri": str,
             "mlflow_experiment_name": str,
             "mlflow_run_name": str,
+            # NeMo Gym (nemo-rl backend)
+            "gym_env": str,
+            "val_data_path": str,
+            "tool_parser": str,
+            "enable_thinking": bool,
+            "reasoning_parser": str,
+            "max_steps": int,
+            "micro_batch_size": int,
+            "saves_per_epoch": int,
         }
 
 
@@ -1864,6 +1903,15 @@ def lora_grpo(
     mlflow_tracking_uri: Optional[str] = None,
     mlflow_experiment_name: Optional[str] = None,
     mlflow_run_name: Optional[str] = None,
+    # NeMo Gym environment (nemo-rl backend)
+    gym_env: Optional[str] = None,
+    val_data_path: Optional[str] = None,
+    tool_parser: Optional[str] = None,
+    enable_thinking: Optional[bool] = None,
+    reasoning_parser: Optional[str] = None,
+    max_steps: Optional[int] = None,
+    micro_batch_size: Optional[int] = None,
+    saves_per_epoch: Optional[int] = None,
     **kwargs,
 ) -> Any:
     """Run LoRA + GRPO training for reinforcement learning from verifiable rewards.
@@ -1905,7 +1953,8 @@ def lora_grpo(
 
         lora_r: LoRA rank (default: 16).
         lora_alpha: LoRA alpha scaling parameter (default: 8).
-        target_modules: Modules to apply LoRA to (default: auto-detect).
+        target_modules: Modules to apply LoRA to (default: auto-detect; nemo-rl:
+            all linear layers except lm_head).
         max_grad_norm: Gradient clipping norm (default: 0.1).
 
         gpu_memory_utilization: vLLM GPU memory fraction (default: 0.45).
@@ -1915,7 +1964,9 @@ def lora_grpo(
             Saves GPU memory and generally improves training efficiency.
             Only supported with verl backend. Falls back to standard GRPO on ART.
         backend: Backend to use (default: 'verl'). Options: 'verl' (multi-GPU,
-            FSDP, Dr. GRPO support) or 'art' (single-GPU, Unsloth).
+            FSDP, Dr. GRPO support), 'art' (single-GPU, Unsloth) or 'nemo-rl'
+            (NeMo RL on a NeMo Gym 0.7.0 environment given by gym_env; needs
+            $NEMO_RL_ROOT, see lora_grpo_nemo.py).
         iteration_callback: Callback after each iteration: (iteration_num, results_dict).
 
         wandb_project: Weights & Biases project name.
@@ -1924,6 +1975,19 @@ def lora_grpo(
         mlflow_tracking_uri: MLflow tracking server URI.
         mlflow_experiment_name: MLflow experiment name.
         mlflow_run_name: MLflow run name.
+
+        NeMo Gym (nemo-rl backend only):
+            gym_env: Gym environment name (e.g. 'workplace_assistant') or
+                Gym config YAML path. Required for nemo-rl; data_path defaults
+                to the environment's own data.
+            val_data_path: Gym validation JSONL (default: from gym_env / data_path dir).
+            tool_parser: vLLM tool-call parser (default: from the model family).
+            enable_thinking: chat_template_kwargs.enable_thinking (default: True).
+            reasoning_parser: vLLM reasoning parser (default: from the model
+                family when enable_thinking).
+            max_steps: Stop after this many steps (default: num_iterations epochs).
+            micro_batch_size: Training micro batch size per GPU (default: 1).
+            saves_per_epoch: Checkpoints per epoch (default: 1; also used by verl).
 
     Returns:
         Dict with keys: status, checkpoint_path, reward_history,
@@ -2021,6 +2085,14 @@ def lora_grpo(
         mlflow_tracking_uri=mlflow_tracking_uri,
         mlflow_experiment_name=mlflow_experiment_name,
         mlflow_run_name=mlflow_run_name,
+        gym_env=gym_env,
+        val_data_path=val_data_path,
+        tool_parser=tool_parser,
+        enable_thinking=enable_thinking,
+        reasoning_parser=reasoning_parser,
+        max_steps=max_steps,
+        micro_batch_size=micro_batch_size,
+        saves_per_epoch=saves_per_epoch,
         **kwargs,
     )
 
@@ -2043,6 +2115,7 @@ def grpo(
     temperature: float = 0.7,
     max_tokens: int = 512,
     max_prompt_length: int = 16384,
+    max_grad_norm: float = 0.1,
     # vLLM configuration
     gpu_memory_utilization: float = 0.45,
     # Multi-GPU/multi-node configuration
@@ -2051,6 +2124,8 @@ def grpo(
     tensor_parallel_size: int = 1,
     # Algorithm variant
     use_dr_grpo: bool = True,
+    # Backend selection
+    backend: str = "verl",
     # Callbacks
     iteration_callback: Optional[Callable] = None,
     # Logging / experiment tracking
@@ -2060,9 +2135,18 @@ def grpo(
     mlflow_tracking_uri: Optional[str] = None,
     mlflow_experiment_name: Optional[str] = None,
     mlflow_run_name: Optional[str] = None,
+    # NeMo Gym environment (nemo-rl backend)
+    gym_env: Optional[str] = None,
+    val_data_path: Optional[str] = None,
+    tool_parser: Optional[str] = None,
+    enable_thinking: Optional[bool] = None,
+    reasoning_parser: Optional[str] = None,
+    max_steps: Optional[int] = None,
+    micro_batch_size: Optional[int] = None,
+    saves_per_epoch: Optional[int] = None,
     **kwargs,
 ) -> Any:
-    """Run full-parameter GRPO training (no LoRA) via the verl backend.
+    """Run full-parameter GRPO training (no LoRA) via the verl or nemo-rl backend.
 
     Trains all model parameters using Group Relative Policy Optimization.
     This is equivalent to ``lora_grpo(..., lora_r=0, backend="verl")`` but
@@ -2088,12 +2172,15 @@ def grpo(
         temperature: Sampling temperature (default: 0.7).
         max_tokens: Max response tokens per rollout (default: 512).
         max_prompt_length: Max prompt length in tokens (default: 16384).
+        max_grad_norm: Gradient clipping norm (default: 0.1; nemo-rl backend only).
 
         gpu_memory_utilization: vLLM GPU memory fraction (default: 0.45).
         n_gpus: Number of GPUs (default: 1).
         nnodes: Number of nodes (default: 1).
         tensor_parallel_size: vLLM tensor parallelism (default: 1).
         use_dr_grpo: Use Dr. GRPO variant (default: True).
+        backend: 'verl' (default) or 'nemo-rl' (NeMo RL on a NeMo Gym 0.7.0
+            environment given by gym_env; needs $NEMO_RL_ROOT, see lora_grpo_nemo.py).
         iteration_callback: Callback after each iteration.
 
         wandb_project: Weights & Biases project name.
@@ -2102,6 +2189,19 @@ def grpo(
         mlflow_tracking_uri: MLflow tracking server URI.
         mlflow_experiment_name: MLflow experiment name.
         mlflow_run_name: MLflow run name.
+
+        NeMo Gym (nemo-rl backend only):
+            gym_env: Gym environment name (e.g. 'workplace_assistant') or
+                Gym config YAML path. Required for nemo-rl; data_path defaults
+                to the environment's own data.
+            val_data_path: Gym validation JSONL (default: from gym_env / data_path dir).
+            tool_parser: vLLM tool-call parser (default: from the model family).
+            enable_thinking: chat_template_kwargs.enable_thinking (default: True).
+            reasoning_parser: vLLM reasoning parser (default: from the model
+                family when enable_thinking).
+            max_steps: Stop after this many steps (default: num_iterations epochs).
+            micro_batch_size: Training micro batch size per GPU (default: 1).
+            saves_per_epoch: Checkpoints per epoch (default: 1; also used by verl).
 
     Returns:
         Dict with training results including reward_history and checkpoint_path.
@@ -2127,13 +2227,18 @@ def grpo(
             n_gpus=4,
         )
     """
+    if backend not in ("verl", "nemo-rl"):
+        raise ValueError(
+            f"grpo() supports the 'verl' and 'nemo-rl' backends, not {backend!r}. "
+            "Use lora_grpo() for the ART backend."
+        )
     _unsupported = {
-        "backend", "rollout_fn", "tasks", "concurrency",
-        "lora_r", "lora_alpha", "target_modules", "max_lora_rank", "max_grad_norm",
+        "rollout_fn", "tasks", "concurrency",
+        "lora_r", "lora_alpha", "target_modules", "max_lora_rank",
     } & kwargs.keys()
     if _unsupported:
         raise ValueError(
-            "grpo() only supports verl full fine-tuning. "
+            "grpo() only supports full fine-tuning. "
             f"Unsupported arguments: {', '.join(sorted(_unsupported))}. "
             "Use lora_grpo() for LoRA training or ART backend."
         )
@@ -2165,8 +2270,17 @@ def grpo(
         mlflow_tracking_uri=mlflow_tracking_uri,
         mlflow_experiment_name=mlflow_experiment_name,
         mlflow_run_name=mlflow_run_name,
-        # Full fine-tuning: no LoRA, verl only
+        gym_env=gym_env,
+        val_data_path=val_data_path,
+        tool_parser=tool_parser,
+        enable_thinking=enable_thinking,
+        reasoning_parser=reasoning_parser,
+        max_steps=max_steps,
+        micro_batch_size=micro_batch_size,
+        saves_per_epoch=saves_per_epoch,
+        max_grad_norm=max_grad_norm,
+        # Full fine-tuning: no LoRA
         lora_r=0,
-        backend="verl",
+        backend=backend,
         **kwargs,
     )
