@@ -62,12 +62,16 @@ result = algo.train(
 | `art_model_name` | `str` | auto | Model name for ART registration |
 | `art_project` | `str` | `"training-hub-grpo"` | ART project name |
 | `concurrency` | `int` | `32` | Max concurrent rollouts |
+| `art_vllm_runtime_bin` | `str` | `None` | Exported as `ART_VLLM_RUNTIME_BIN` in the training subprocess — use a pre-provisioned ART vLLM runtime in images without uv (RHAI-19880). |
 
 ## Limitations
 
 - Single GPU only (no multi-GPU support)
 - Best suited for models up to ~8B parameters
 - Requires `openpipe-art` package
+- Without `art_vllm_runtime_bin`/`ART_VLLM_RUNTIME_BIN` (or a
+  pre-provisioned managed runtime), the training environment must have `uv`
+  on `PATH` so ART can install its managed vLLM runtime on demand
 
 ## See Also
 
