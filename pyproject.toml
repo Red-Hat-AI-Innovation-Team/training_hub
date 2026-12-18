@@ -69,6 +69,12 @@ cuda = [
 
 lora = [
     "unsloth>=2026.1.1",
+    # unsloth imports unsloth_zoo unconditionally, but only the PyPI wheels
+    # declare it (build-time injected metadata). Source and git installs -
+    # including the opendatahub-io midstream fork used for RHAI stacks - have
+    # a minimal dependency set, so the zoo must be declared here or it is
+    # absent from resolutions built from source.
+    "unsloth-zoo>=2026.1.1",
     "trl>=0.18.0",
     "xformers>=0.0.33.post1",
 ]
