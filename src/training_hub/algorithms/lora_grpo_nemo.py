@@ -105,6 +105,14 @@ DEFAULT_TOOL_PARSER = "hermes"
 # LoRA on every linear layer except the output head
 LORA_EXCLUDE_MODULES = ["lm_head", "*.lm_head"]
 
+# Judge model server the backend adds to the Gym config when judge_base_url is set;
+# the environment's judge references are pointed at it. Its API key is read from
+# JUDGE_API_KEY_ENV in the training process, so the key is never written to disk.
+JUDGE_SERVER_NAME = "training_hub_judge"
+JUDGE_API_KEY_ENV = "TRAINING_HUB_JUDGE_API_KEY"
+# Name of the model being trained in Gym configs; references to it are self-judging
+POLICY_SERVER_NAME = "policy_model"
+
 # Lines NeMo RL's grpo_train prints for every step (nemo_rl/algorithms/grpo.py)
 _STEP_RE = re.compile(r"=+ Step (\d+)/(\d+) =+")
 _LOSS_RE = re.compile(r"•\s*Loss:\s*(-?[\d.eE+-]+|nan)")
@@ -188,6 +196,96 @@ def _resolve_gym_env(gym_dir: Path, gym_env: str) -> Path:
         )
     available = sorted(p.parent.parent.name for p in (gym_dir / "resources_servers").glob("*/configs/*.yaml"))
     raise ValueError(f"Unknown Gym environment {gym_env!r}. Available: {sorted(set(available))}")
+
+
+def _judge_refs(config: Path) -> list[dict[str, str]]:
+    """The judge model references of the resources servers in a Gym config.
+
+    A judge reference is a resources server field ``<x>_model_server: {type:
+    responses_api_models, name: ...}``, usually ``judge_model_server``. Its target is
+    POLICY_SERVER_NAME when the model being trained judges itself. Each is returned as
+    {instance, server, key, target}.
+    """
+    refs = []
+    for instance, block in (yaml.safe_load(config.read_text()) or {}).items():
+        servers = block.get("resources_servers") if isinstance(block, dict) else None
+        for server, fields in (servers or {}).items():
+            for key, value in (fields or {}).items():
+                if (key.endswith("_model_server") and isinstance(value, dict)
+                        and value.get("type") == "responses_api_models"
+                        and value.get("name")):
+                    refs.append({"instance": instance, "server": server, "key": key, "target": value["name"]})
+    return refs
+
+
+def _defined_model_servers(config: Path) -> set[str]:
+    """Names of the model servers a Gym config defines itself."""
+    data = yaml.safe_load(config.read_text()) or {}
+    return {name for name, block in data.items() if isinstance(block, dict) and "responses_api_models" in block}
+
+
+def _judge_overlay(params: Dict[str, Any], env_config: Path) -> dict:
+    """The Gym config entries that give gym_env its judge model (empty if it needs none).
+
+    With judge_base_url set, every judge reference of the environment, including a
+    self-judging one (the policy as judge), is pointed at a model server for that
+    OpenAI-compatible endpoint: a vLLM server, the NVIDIA API, OpenAI, ... The server is
+    Gym's ``vllm_model``, which sends Gym's Responses API calls to the endpoint as
+    ``/v1/chat/completions`` (Gym's ``openai_model`` would need ``/v1/responses``, which
+    many endpoints lack). Without it, an environment whose judge is neither the policy nor
+    defined in its own config fails here instead of when Gym starts.
+    """
+    refs = _judge_refs(env_config)
+    base_url = params.get("judge_base_url")
+    if not base_url:
+        if params.get("judge_model_name"):
+            raise ValueError("judge_model_name needs judge_base_url (the judge's OpenAI-compatible endpoint)")
+        missing = sorted({r["target"] for r in refs} - _defined_model_servers(env_config) - {POLICY_SERVER_NAME})
+        if missing:
+            raise ValueError(
+                f"Gym environment {env_config.name} needs a judge model ({', '.join(missing)}), which its "
+                "config does not define. Pass judge_base_url and judge_model_name (an OpenAI-compatible "
+                "endpoint serving the judge, e.g. `vllm serve <model>` on spare GPUs)."
+            )
+        return {}
+    if not refs:
+        raise ValueError(
+            f"judge_base_url is set, but Gym environment {env_config.name} has no judge model reference "
+            "(no resources server `*_model_server` field)."
+        )
+    if not params.get("judge_model_name"):
+        raise ValueError("judge_base_url needs judge_model_name (the model name the endpoint serves)")
+
+    overlay: dict[str, Any] = {}
+    for ref in refs:
+        server_fields = (overlay.setdefault(ref["instance"], {})
+                         .setdefault("resources_servers", {}).setdefault(ref["server"], {}))
+        server_fields[ref["key"]] = {"type": "responses_api_models", "name": JUDGE_SERVER_NAME}
+    overlay[JUDGE_SERVER_NAME] = {
+        "responses_api_models": {
+            "vllm_model": {
+                "entrypoint": "app.py",
+                "base_url": base_url,
+                "api_key": f"${{oc.env:{JUDGE_API_KEY_ENV},EMPTY}}",
+                "model": params["judge_model_name"],
+                "return_token_id_information": False,
+                # Reasoning a judge returns separately stays out of its answer text
+                "uses_reasoning_parser": True,
+            },
+        },
+    }
+    return overlay
+
+
+def _deep_merge(base: dict, extra: dict) -> dict:
+    """base updated with extra, merging nested dicts (extra wins)."""
+    merged = dict(base)
+    for key, value in extra.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
 
 
 def _gym_config_path_arg(gym_dir: Path, config: Path) -> str:
@@ -390,8 +488,13 @@ def _resolve_parsers(params: Dict[str, Any]) -> tuple[str, Optional[str], bool]:
 
 
 def _build_nemo_rl_config(params: Dict[str, Any], *, base_config: str, gym_config: str,
-                          train_path: str, val_path: Optional[str], n_train_rows: int) -> dict:
-    """The NeMo RL config overlay for a training_hub run (merged onto base_config by NeMo RL)."""
+                          train_path: str, val_path: Optional[str], n_train_rows: int,
+                          nemo_gym_extra: Optional[dict] = None) -> dict:
+    """The NeMo RL config overlay for a training_hub run (merged onto base_config by NeMo RL).
+
+    nemo_gym_extra (e.g. the judge model server) and then params["gym_overrides"] are
+    merged into env.nemo_gym, the config NeMo RL hands to Gym.
+    """
     ckpt_output_dir = os.path.abspath(params["ckpt_output_dir"])
     group_size = params.get("group_size", 8)
     prompt_batch_size = params.get("prompt_batch_size", 100)
@@ -429,7 +532,7 @@ def _build_nemo_rl_config(params: Dict[str, Any], *, base_config: str, gym_confi
 
     mlflow_tracking_uri = params.get("mlflow_tracking_uri") or os.environ.get("MLFLOW_TRACKING_URI")
 
-    return {
+    config = {
         "defaults": base_config,
         "grpo": {
             "num_prompts_per_step": prompt_batch_size,
@@ -553,6 +656,12 @@ def _build_nemo_rl_config(params: Dict[str, Any], *, base_config: str, gym_confi
         },
         "cluster": {"gpus_per_node": n_gpus, "num_nodes": nnodes},
     }
+    nemo_gym = config["env"]["nemo_gym"]
+    for extra in (nemo_gym_extra, params.get("gym_overrides")):
+        if extra:
+            nemo_gym = _deep_merge(nemo_gym, extra)
+    config["env"]["nemo_gym"] = nemo_gym
+    return config
 
 
 # ---------------------------------------------------------------------------
@@ -668,6 +777,14 @@ class NeMoRLGymGRPOBackend(Backend):
         reasoning_parser: vLLM reasoning parser (default: picked from the model family
             when enable_thinking, e.g. "qwen3"; "" turns it off).
         target_modules: LoRA target modules (default: all linear layers except lm_head).
+        judge_base_url / judge_model_name / judge_api_key: an OpenAI-compatible endpoint
+            serving the judge model, for environments whose reward needs a judge (e.g.
+            simpleqa, or math_with_judge with should_use_judge). Every judge reference of
+            the environment is pointed at it. The key (default: none) is passed to Gym
+            through the environment, never written to the config file.
+        gym_overrides: Dict deep-merged into the Gym config (NeMo RL's env.nemo_gym), to
+            set Gym fields not exposed here, e.g. {"math_with_judge": {"resources_servers":
+            {"math_with_judge": {"should_use_judge": True}}}}.
         GRPO and LoRA hyperparameters, max_steps, n_gpus, nnodes, tensor_parallel_size,
         gpu_memory_utilization, micro_batch_size, saves_per_epoch, mlflow_*.
 
@@ -692,6 +809,11 @@ class NeMoRLGymGRPOBackend(Backend):
         nemo_rl_root = _nemo_rl_root()
         gym_dir = Path(nemo_rl_root) / NEMO_RL_GYM_DIR
         env_config = _resolve_gym_env(gym_dir, params.get("gym_env"))
+        gym_overrides = params.get("gym_overrides")
+        if gym_overrides is not None and not isinstance(gym_overrides, dict):
+            raise ValueError(f"gym_overrides must be a dict, not {type(gym_overrides).__name__}")
+        # Before any data download, so a missing judge fails fast
+        judge_overlay = _judge_overlay(params, env_config)
         base_config = os.path.join(nemo_rl_root, NEMO_RL_BASE_CONFIG)
         if not os.path.isfile(base_config):
             raise FileNotFoundError(f"NeMo RL base config {base_config} not found")
@@ -727,6 +849,7 @@ class NeMoRLGymGRPOBackend(Backend):
         config = _build_nemo_rl_config(
             params, base_config=base_config, gym_config=_gym_config_path_arg(gym_dir, env_config),
             train_path=train_path, val_path=val_path, n_train_rows=n_train_rows,
+            nemo_gym_extra=judge_overlay,
         )
         config_path = os.path.join(ckpt_output_dir, "nemo_rl_config.yaml")
         with open(config_path, "w") as f:
@@ -749,10 +872,15 @@ class NeMoRLGymGRPOBackend(Backend):
             params.get("lora_r", 16), max_steps, vllm_cfg["http_server_serving_chat_kwargs"]["tool_parser"],
             vllm_cfg["http_server_serving_chat_kwargs"].get("reasoning_parser"), enable_thinking, config_path,
         )
+        if judge_overlay:
+            logger.info("Judge model: %s at %s (for %s)", params["judge_model_name"], params["judge_base_url"],
+                        ", ".join(sorted({r["target"] for r in _judge_refs(env_config)})))
 
         env = _clean_env()
         if params.get("mlflow_tracking_uri"):
             env["MLFLOW_TRACKING_URI"] = params["mlflow_tracking_uri"]
+        if params.get("judge_api_key"):
+            env[JUDGE_API_KEY_ENV] = params["judge_api_key"]
 
         log_path = os.path.join(ckpt_output_dir, "nemo_rl_training.log")
         metrics_path = os.path.join(ckpt_output_dir, "training_metrics.jsonl")

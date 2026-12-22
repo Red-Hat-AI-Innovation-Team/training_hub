@@ -53,6 +53,50 @@ private_agent:
           jsonl_fpath: resources_servers/private_env/data/train.jsonl
 """
 
+# Trimmed from Gym 0.7.0's judge environments: the parts the judge wiring reads.
+# math_with_judge: the policy judges itself (and only when should_use_judge is on)
+MATH_JUDGE_YAML = """\
+math_with_judge:
+  resources_servers:
+    math_with_judge:
+      entrypoint: app.py
+      judge_model_server:
+        type: responses_api_models
+        name: policy_model
+      should_use_judge: false
+"""
+
+# simpleqa: the judge (genrm_model) is defined by none of the env's configs
+SIMPLEQA_YAML = """\
+simpleqa:
+  resources_servers:
+    simpleqa:
+      entrypoint: app.py
+      judge_model_server:
+        type: responses_api_models
+        name: genrm_model
+simpleqa_simple_agent:
+  responses_api_agents:
+    simple_agent:
+      model_server:
+        type: responses_api_models
+        name: policy_model
+"""
+
+# frontierscience_judge: the env defines its own judge server
+OWN_JUDGE_YAML = """\
+own_judge:
+  resources_servers:
+    own_judge:
+      judge_model_server:
+        type: responses_api_models
+        name: judge_model
+judge_model:
+  responses_api_models:
+    openai_model:
+      openai_base_url: https://integrate.api.nvidia.com/v1
+"""
+
 STEP_LOG = """\
 ========================= Step 1/4 =========================
 ▶ Generating responses for batch of size 8...
@@ -86,7 +130,9 @@ def _make_nemo_rl_root(root: Path, gym_version=(0, 7, 0)) -> Path:
     info.parent.mkdir(parents=True)
     major, minor, patch = gym_version
     info.write_text(f'MAJOR = {major}\nMINOR = {minor}\nPATCH = {patch}\nPRE_RELEASE = ""\n')
-    for env, text in (("workplace_assistant", WORKPLACE_YAML), ("private_env", PRIVATE_YAML)):
+    for env, text in (("workplace_assistant", WORKPLACE_YAML), ("private_env", PRIVATE_YAML),
+                      ("math_with_judge", MATH_JUDGE_YAML), ("simpleqa", SIMPLEQA_YAML),
+                      ("own_judge", OWN_JUDGE_YAML)):
         config = gym / "resources_servers" / env / "configs" / f"{env}.yaml"
         config.parent.mkdir(parents=True)
         config.write_text(text)
@@ -457,6 +503,92 @@ def test_non_gym_data_rejected(setup, tmp_path):
         NeMoRLGymGRPOBackend().execute_training(_params(setup, data_path=str(plain)))
 
 
+# --- judge model -------------------------------------------------------------
+
+JUDGE = {"judge_base_url": "http://judge-host:8000/v1", "judge_model_name": "Qwen/Qwen3-8B"}
+
+
+def _judge_server(config) -> dict:
+    return config["env"]["nemo_gym"]["training_hub_judge"]["responses_api_models"]["vllm_model"]
+
+
+def test_env_without_judge_gets_no_judge_server(setup):
+    nemo_gym = _run(setup)["env"]["nemo_gym"]
+    assert "training_hub_judge" not in nemo_gym
+    assert set(nemo_gym) == {"port_range_low", "port_range_high", "config_paths", "policy_model"}
+
+
+def test_judge_endpoint_replaces_env_judge(setup):
+    config = _run(setup, gym_env="simpleqa", **JUDGE)
+    nemo_gym = config["env"]["nemo_gym"]
+    assert nemo_gym["simpleqa"] == {"resources_servers": {"simpleqa": {
+        "judge_model_server": {"type": "responses_api_models", "name": "training_hub_judge"}}}}
+    assert _judge_server(config) == {
+        "entrypoint": "app.py",
+        "base_url": "http://judge-host:8000/v1",
+        "api_key": "${oc.env:TRAINING_HUB_JUDGE_API_KEY,EMPTY}",
+        "model": "Qwen/Qwen3-8B",
+        "return_token_id_information": False,
+        "uses_reasoning_parser": True,
+    }
+    # The agent's own model_server (the policy) is not a judge reference
+    assert "simpleqa_simple_agent" not in nemo_gym
+
+
+def test_judge_api_key_passed_by_env_not_written(setup):
+    _run(setup, gym_env="simpleqa", judge_api_key="sk-secret", **JUDGE)
+    assert "sk-secret" not in (setup["out"] / "nemo_rl_config.yaml").read_text()
+    assert setup["launches"][-1]["env"]["TRAINING_HUB_JUDGE_API_KEY"] == "sk-secret"
+
+
+def test_judge_endpoint_replaces_self_judging_policy(setup):
+    overrides = {"math_with_judge": {"resources_servers": {"math_with_judge": {"should_use_judge": True}}}}
+    config = _run(setup, gym_env="math_with_judge", gym_overrides=overrides, **JUDGE)
+    fields = config["env"]["nemo_gym"]["math_with_judge"]["resources_servers"]["math_with_judge"]
+    assert fields == {"judge_model_server": {"type": "responses_api_models", "name": "training_hub_judge"},
+                      "should_use_judge": True}
+    assert _judge_server(config)["model"] == "Qwen/Qwen3-8B"
+
+
+def test_self_judging_env_needs_no_judge(setup):
+    config = _run(setup, gym_env="math_with_judge")
+    assert "training_hub_judge" not in config["env"]["nemo_gym"]
+
+
+def test_env_defining_its_own_judge_needs_no_params(setup):
+    config = _run(setup, gym_env="own_judge")
+    assert "training_hub_judge" not in config["env"]["nemo_gym"]
+
+
+def test_missing_judge_fails_before_launch(setup):
+    with pytest.raises(ValueError, match=r"needs a judge model \(genrm_model\)"):
+        _run(setup, gym_env="simpleqa")
+    assert setup["launches"] == []
+
+
+@pytest.mark.parametrize("params, error", [
+    ({"gym_env": "simpleqa", "judge_base_url": "http://judge:8000/v1"}, "needs judge_model_name"),
+    ({"gym_env": "simpleqa", "judge_model_name": "Qwen/Qwen3-8B"}, "needs judge_base_url"),
+    (dict(JUDGE), "has no judge model reference"),  # workplace_assistant has no judge
+    ({"gym_overrides": ["not", "a", "dict"]}, "gym_overrides must be a dict"),
+])
+def test_invalid_judge_params_rejected(setup, params, error):
+    with pytest.raises(ValueError, match=error):
+        _run(setup, **params)
+    assert setup["launches"] == []
+
+
+def test_gym_overrides_merged_into_gym_config(setup):
+    overrides = {"workplace_assistant_simple_agent": {"responses_api_agents": {"simple_agent": {"max_steps": 10}}},
+                 "policy_model": {"responses_api_models": {"vllm_model": {"extra_body": {"top_p": 0.9}}}}}
+    nemo_gym = _run(setup, gym_overrides=overrides)["env"]["nemo_gym"]
+    assert nemo_gym["workplace_assistant_simple_agent"] == overrides["workplace_assistant_simple_agent"]
+    # Deep merge: the backend's own policy_model fields stay
+    vllm_model = nemo_gym["policy_model"]["responses_api_models"]["vllm_model"]
+    assert vllm_model["extra_body"] == {"chat_template_kwargs": {"enable_thinking": True}, "top_p": 0.9}
+    assert "uses_reasoning_parser" in vllm_model
+
+
 # --- public API -------------------------------------------------------------
 
 def test_lora_grpo_and_grpo_route_to_nemo_rl(setup):
@@ -481,6 +613,16 @@ def test_lora_grpo_and_grpo_route_to_nemo_rl(setup):
     assert config["policy"]["automodel_cfg"]["lora_cfg"] == {"enabled": False}
     assert config["policy"]["max_grad_norm"] == 0.3
     assert _vllm_model(config)["extra_body"]["chat_template_kwargs"]["enable_thinking"] is True
+
+    overrides = {"math_with_judge": {"resources_servers": {"math_with_judge": {"should_use_judge": True}}}}
+    for fn in (lora_grpo, grpo):
+        fn("Qwen/Qwen3-1.7B", str(setup["out"]), backend="nemo-rl", gym_env="math_with_judge",
+           judge_api_key="sk-x", gym_overrides=overrides, **JUDGE, **common)
+        config = _config(setup)
+        assert _judge_server(config)["base_url"] == JUDGE["judge_base_url"]
+        assert config["env"]["nemo_gym"]["math_with_judge"]["resources_servers"]["math_with_judge"][
+            "should_use_judge"] is True
+        assert setup["launches"][-1]["env"]["TRAINING_HUB_JUDGE_API_KEY"] == "sk-x"
 
     with pytest.raises(ValueError, match="'verl' and 'nemo-rl'"):
         grpo("Qwen/Qwen3-1.7B", str(setup["out"]), backend="art", **common)

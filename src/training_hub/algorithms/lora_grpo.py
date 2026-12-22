@@ -1636,6 +1636,10 @@ class LoRAGRPOAlgorithm(Algorithm):
         max_steps: Optional[int] = None,
         micro_batch_size: Optional[int] = None,
         saves_per_epoch: Optional[int] = None,
+        judge_base_url: Optional[str] = None,
+        judge_model_name: Optional[str] = None,
+        judge_api_key: Optional[str] = None,
+        gym_overrides: Optional[dict] = None,
         **kwargs,
     ) -> Any:
         """Execute LoRA + GRPO training.
@@ -1718,6 +1722,12 @@ class LoRAGRPOAlgorithm(Algorithm):
                 max_steps: Stop after this many steps (default: num_iterations epochs).
                 micro_batch_size: Training micro batch size per GPU (default: 1).
                 saves_per_epoch: Checkpoints per epoch (default: 1; also used by verl).
+                judge_base_url: OpenAI-compatible endpoint serving a judge model, for
+                    environments whose reward needs one (nemo-rl only).
+                judge_model_name: Model name served at judge_base_url.
+                judge_api_key: API key for judge_base_url (default: none).
+                gym_overrides: Dict deep-merged into the Gym config (e.g. to set
+                    should_use_judge), for Gym fields not exposed as parameters.
 
         Returns:
             Dict with training results including reward_history, timing, and checkpoint path.
@@ -1771,6 +1781,10 @@ class LoRAGRPOAlgorithm(Algorithm):
             "max_steps": max_steps,
             "micro_batch_size": micro_batch_size,
             "saves_per_epoch": saves_per_epoch,
+            "judge_base_url": judge_base_url,
+            "judge_model_name": judge_model_name,
+            "judge_api_key": judge_api_key,
+            "gym_overrides": gym_overrides,
         }
 
         for key, value in optional_params.items():
@@ -1841,6 +1855,10 @@ class LoRAGRPOAlgorithm(Algorithm):
             "max_steps": int,
             "micro_batch_size": int,
             "saves_per_epoch": int,
+            "judge_base_url": str,
+            "judge_model_name": str,
+            "judge_api_key": str,
+            "gym_overrides": dict,
         }
 
 
@@ -1912,6 +1930,10 @@ def lora_grpo(
     max_steps: Optional[int] = None,
     micro_batch_size: Optional[int] = None,
     saves_per_epoch: Optional[int] = None,
+    judge_base_url: Optional[str] = None,
+    judge_model_name: Optional[str] = None,
+    judge_api_key: Optional[str] = None,
+    gym_overrides: Optional[dict] = None,
     **kwargs,
 ) -> Any:
     """Run LoRA + GRPO training for reinforcement learning from verifiable rewards.
@@ -1988,6 +2010,12 @@ def lora_grpo(
             max_steps: Stop after this many steps (default: num_iterations epochs).
             micro_batch_size: Training micro batch size per GPU (default: 1).
             saves_per_epoch: Checkpoints per epoch (default: 1; also used by verl).
+            judge_base_url: OpenAI-compatible endpoint serving a judge model, for
+                environments whose reward needs one (nemo-rl only).
+            judge_model_name: Model name served at judge_base_url.
+            judge_api_key: API key for judge_base_url (default: none).
+            gym_overrides: Dict deep-merged into the Gym config (e.g. to set
+                should_use_judge), for Gym fields not exposed as parameters.
 
     Returns:
         Dict with keys: status, checkpoint_path, reward_history,
@@ -2093,6 +2121,10 @@ def lora_grpo(
         max_steps=max_steps,
         micro_batch_size=micro_batch_size,
         saves_per_epoch=saves_per_epoch,
+        judge_base_url=judge_base_url,
+        judge_model_name=judge_model_name,
+        judge_api_key=judge_api_key,
+        gym_overrides=gym_overrides,
         **kwargs,
     )
 
@@ -2144,6 +2176,10 @@ def grpo(
     max_steps: Optional[int] = None,
     micro_batch_size: Optional[int] = None,
     saves_per_epoch: Optional[int] = None,
+    judge_base_url: Optional[str] = None,
+    judge_model_name: Optional[str] = None,
+    judge_api_key: Optional[str] = None,
+    gym_overrides: Optional[dict] = None,
     **kwargs,
 ) -> Any:
     """Run full-parameter GRPO training (no LoRA) via the verl or nemo-rl backend.
@@ -2202,6 +2238,12 @@ def grpo(
             max_steps: Stop after this many steps (default: num_iterations epochs).
             micro_batch_size: Training micro batch size per GPU (default: 1).
             saves_per_epoch: Checkpoints per epoch (default: 1; also used by verl).
+            judge_base_url: OpenAI-compatible endpoint serving a judge model, for
+                environments whose reward needs one (nemo-rl only).
+            judge_model_name: Model name served at judge_base_url.
+            judge_api_key: API key for judge_base_url (default: none).
+            gym_overrides: Dict deep-merged into the Gym config (e.g. to set
+                should_use_judge), for Gym fields not exposed as parameters.
 
     Returns:
         Dict with training results including reward_history and checkpoint_path.
@@ -2278,6 +2320,10 @@ def grpo(
         max_steps=max_steps,
         micro_batch_size=micro_batch_size,
         saves_per_epoch=saves_per_epoch,
+        judge_base_url=judge_base_url,
+        judge_model_name=judge_model_name,
+        judge_api_key=judge_api_key,
+        gym_overrides=gym_overrides,
         max_grad_norm=max_grad_norm,
         # Full fine-tuning: no LoRA
         lora_r=0,
