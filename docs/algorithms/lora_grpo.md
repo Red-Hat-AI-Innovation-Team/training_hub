@@ -6,11 +6,12 @@
 
 LoRA + GRPO trains LoRA adapters on tool-calling agents using Group Relative Policy Optimization (GRPO) with reinforcement learning from verifiable rewards (RLVR). Instead of supervised fine-tuning on demonstrations, the model learns by generating tool calls and receiving reward signals based on correctness.
 
-Training Hub provides two backends for this algorithm:
+Training Hub provides three backends for this algorithm:
 - **ART** (`backend="art"`) — Single-GPU training using [OpenPipe ART](https://github.com/OpenPipe/ART) with co-located vLLM + [Unsloth](https://github.com/unslothai/unsloth) GRPO
 - **verl** (`backend="verl"`) — Multi-GPU distributed training using [verl](https://github.com/volcengine/verl) with FSDP + vLLM via Ray
+- **NeMo RL** (`backend="nemo-rl"`) — GRPO on [NeMo Gym](https://github.com/NVIDIA-NeMo/Gym) environments, trained by [NeMo RL](https://github.com/NVIDIA-NeMo/RL) from a source checkout (see [NeMo RL Backend](/api/backends/nemo-rl))
 
-Both backends support single-turn and multi-turn tool-call data. Multi-turn traces are automatically decomposed into per-turn training samples, where each sample contains the ground-truth conversation prefix and the expected tool call at that turn.
+The ART and verl backends support single-turn and multi-turn tool-call data. Multi-turn traces are automatically decomposed into per-turn training samples, where each sample contains the ground-truth conversation prefix and the expected tool call at that turn. The NeMo RL backend instead trains on NeMo Gym environments, where the model calls tools live and a verifier scores the result.
 
 ## When to Use LoRA + GRPO
 
@@ -231,6 +232,7 @@ verl and vLLM constraints. Key things to be aware of:
 - [`LoRAGRPOAlgorithm` Class Reference](/api/classes/LoRAGRPOAlgorithm)
 - [ART Backend](/api/backends/art-grpo)
 - [verl Backend](/api/backends/verl)
+- [NeMo RL Backend](/api/backends/nemo-rl)
 
 **Related topics:**
 - [Experiment Tracking & Logging](/guides/logging) — W&B and MLflow integration

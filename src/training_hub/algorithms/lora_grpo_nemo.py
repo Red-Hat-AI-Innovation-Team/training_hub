@@ -21,10 +21,9 @@ Gym recipes (``examples/nemo_gym/*.yaml``).
 Versions: NeMo Gym 0.7.0, through NeMo RL v0.8.0 (whose 3rdparty/Gym-workspace/Gym
 submodule is pinned to Gym v0.7.0). The backend checks the checkout's Gym version.
 
-Setup (once):
-    git clone --recurse-submodules --branch v0.8.0 https://github.com/NVIDIA-NeMo/RL.git
-    cd RL && uv venv && uv sync --extra nemo_gym   # see NeMo RL's install docs
-    export NEMO_RL_ROOT=$PWD
+Setup (once; NeMo RL is source-only, the "nemo-rl" package on PyPI is a placeholder):
+    examples/scripts/setup_nemo_rl.sh /path/to/nemo-rl   # clone v0.8.0 + venvs
+    export NEMO_RL_ROOT=/path/to/nemo-rl
 
 Usage (the environment name is all that is required; its public data is
 downloaded and collated with Gym's own ``gym dataset collate``):
@@ -70,6 +69,14 @@ GYM_TRAINING_MODEL_CONFIG = "responses_api_models/vllm_model/configs/vllm_model_
 # NeMo Gym version this backend targets, and where NeMo RL keeps its Gym checkout
 GYM_VERSION = (0, 7)
 NEMO_RL_GYM_DIR = "3rdparty/Gym-workspace/Gym"
+
+# Gym looks up server directories (<root>/<server type>/<name>/) under the roots in this
+# variable before the Gym checkout; a custom environment's root is put here so Gym runs
+# it unmodified.
+GYM_EXTRA_ROOTS_ENV = "NEMO_GYM_EXTRA_ROOTS"
+GYM_SERVER_TYPES = ("resources_servers", "responses_api_agents", "responses_api_models", "environment_servers")
+# Row fields Gym routes a data row to its agent by (any one is enough)
+GYM_ROUTING_KEYS = ("agent_ref", "task_source", "environment_name")
 
 # Fixed choices (not exposed): checkpoints kept, validation cadence
 KEEP_TOP_K = 3
@@ -130,8 +137,8 @@ def _nemo_rl_root() -> str:
     root = os.environ.get("NEMO_RL_ROOT")
     if not root:
         raise ValueError(
-            "Set NEMO_RL_ROOT to a NeMo RL v0.8.0 checkout "
-            "(git clone --recurse-submodules --branch v0.8.0 https://github.com/NVIDIA-NeMo/RL.git)."
+            "Set NEMO_RL_ROOT to a NeMo RL v0.8.0 checkout; create one with "
+            "examples/scripts/setup_nemo_rl.sh (NeMo RL is not installable from PyPI)."
         )
     root = os.path.abspath(os.path.expanduser(root))
     if not os.path.isfile(os.path.join(root, NEMO_RL_ENTRYPOINT)):
@@ -167,35 +174,118 @@ def _check_gym_version(nemo_rl_root: str) -> None:
         )
 
 
-def _resolve_gym_env(gym_dir: Path, gym_env: str) -> Path:
-    """The Gym config file for gym_env.
+def _config_root(config: Path) -> Optional[Path]:
+    """The Gym root of a server config: <root> for <root>/<server type>/<name>/configs/<x>.yaml."""
+    parts = config.resolve().parts
+    if len(parts) >= 5 and parts[-2] == "configs" and parts[-4] in GYM_SERVER_TYPES:
+        return Path(*parts[:-4])
+    return None
 
-    gym_env is an environment name (``workplace_assistant`` ->
-    ``resources_servers/workplace_assistant/configs/workplace_assistant.yaml``)
-    or a path to a Gym config YAML (absolute, or relative to the Gym checkout).
+
+def _resolve_gym_env(gym_dir: Path, gym_env: str) -> tuple[Path, Path]:
+    """(config YAML, Gym root) of gym_env.
+
+    An environment is a directory ``<root>/resources_servers/<name>/`` holding app.py,
+    requirements.txt, configs/<name>.yaml and (optionally) data/. gym_env is one of:
+      - a name of an environment in the Gym checkout, e.g. "workplace_assistant";
+      - the path of an environment directory (a custom one: your tools and verifier);
+      - the path of a config YAML, for an environment with several configs (relative
+        paths: the cwd, then the Gym checkout).
+    The root is the Gym checkout for built-in environments, else the custom one's <root>.
     """
     if not gym_env:
         raise ValueError(
-            "gym_env is required for the nemo-rl backend: the NeMo Gym environment to train on, "
-            "e.g. gym_env='workplace_assistant'."
+            "gym_env is required for the nemo-rl backend: a NeMo Gym environment name "
+            "(e.g. 'workplace_assistant') or the path of an environment directory."
         )
     path = Path(gym_env).expanduser()
     if path.suffix in (".yaml", ".yml"):
-        config = path if path.is_absolute() else gym_dir / path
-        if not config.is_file():
-            raise FileNotFoundError(f"Gym config {gym_env} not found (relative paths are resolved in {gym_dir})")
-        return config
-    config = gym_dir / "resources_servers" / gym_env / "configs" / f"{gym_env}.yaml"
-    if config.is_file():
-        return config
-    env_configs = gym_dir / "resources_servers" / gym_env / "configs"
-    if env_configs.is_dir():
-        choices = sorted(str(p.relative_to(gym_dir)) for p in env_configs.glob("*.yaml"))
-        raise FileNotFoundError(
-            f"Gym environment {gym_env!r} has no {config.name}; pass one of its configs as gym_env: {choices}"
+        # Relative to the cwd, else to the Gym checkout (a built-in env's other configs)
+        config = path if path.is_absolute() or path.is_file() else gym_dir / path
+    elif len(path.parts) == 1 and (gym_dir / "resources_servers" / gym_env).is_dir():
+        # A bare name is a built-in environment, even if the cwd has a directory of that name
+        config = gym_dir / "resources_servers" / gym_env / "configs" / f"{gym_env}.yaml"
+    elif path.is_dir():
+        config = path / "configs" / f"{path.resolve().name}.yaml"
+    elif len(path.parts) == 1:
+        available = sorted(p.parent.parent.name
+                           for p in (gym_dir / "resources_servers").glob("*/configs/*.yaml"))
+        raise ValueError(
+            f"Unknown Gym environment {gym_env!r}. Built-in: {sorted(set(available))}. "
+            "For a custom environment pass its directory path."
         )
-    available = sorted(p.parent.parent.name for p in (gym_dir / "resources_servers").glob("*/configs/*.yaml"))
-    raise ValueError(f"Unknown Gym environment {gym_env!r}. Available: {sorted(set(available))}")
+    else:
+        raise FileNotFoundError(f"Gym environment directory {gym_env} not found")
+    if not config.is_file():
+        choices = sorted(str(p) for p in config.parent.glob("*.yaml")) if config.parent.is_dir() else []
+        raise FileNotFoundError(
+            f"Gym config {config} not found" + (f"; pass one of these as gym_env: {choices}" if choices else "")
+        )
+    config = config.resolve()
+    return config, _config_root(config) or gym_dir.resolve()
+
+
+def _gym_blocks(config: Path) -> list[tuple[str, str, str, dict]]:
+    """(instance, server type, server name, fields) for every server block in a Gym config."""
+    blocks = []
+    for instance, block in (yaml.safe_load(config.read_text()) or {}).items():
+        if not isinstance(block, dict):
+            continue
+        for server_type in GYM_SERVER_TYPES:
+            for name, fields in (block.get(server_type) or {}).items():
+                if isinstance(fields, dict):
+                    blocks.append((instance, server_type, name, fields))
+    return blocks
+
+
+def _check_env_servers(roots: list[Path], env_config: Path) -> None:
+    """Fail unless every server the environment starts has a server directory Gym can find.
+
+    Gym starts ``<root>/<server type>/<name>/<entrypoint>`` from the first root whose
+    directory has a requirements.txt or pyproject.toml (its venv recipe); without this
+    check a missing one only fails once NeMo RL is starting Gym on the GPUs.
+    """
+    missing = []
+    for instance, server_type, name, fields in _gym_blocks(env_config):
+        if "entrypoint" not in fields:
+            continue
+        dirs = [root / server_type / name for root in roots]
+        found = next((d for d in dirs
+                      if (d / "requirements.txt").is_file() or (d / "pyproject.toml").is_file()), None)
+        if found is None:
+            missing.append(f"{instance}: {server_type}/{name} (looked in {[str(d) for d in dirs]})")
+        elif not (found / fields["entrypoint"]).is_file():
+            missing.append(f"{instance}: {found / fields['entrypoint']} does not exist")
+    if missing:
+        raise FileNotFoundError(
+            f"Gym environment {env_config} starts servers Gym cannot find (a server dir needs its "
+            "entrypoint and a requirements.txt or pyproject.toml):\n  " + "\n  ".join(missing)
+        )
+
+
+def _env_agents(env_config: Path) -> list[str]:
+    """The agent instances (responses_api_agents) an environment config defines."""
+    return sorted({instance for instance, server_type, _, _ in _gym_blocks(env_config)
+                   if server_type == "responses_api_agents"})
+
+
+def _agent_max_steps_overlay(env_config: Path, max_steps: Optional[int]) -> dict:
+    """Gym config entries setting the tool-loop limit (max_steps) of the environment's agents."""
+    if max_steps is None:
+        return {}
+    if max_steps < 1:
+        raise ValueError(f"gym_agent_max_steps must be >= 1, got {max_steps}")
+    overlay: dict[str, Any] = {}
+    for instance, server_type, name, fields in _gym_blocks(env_config):
+        # simple_agent's max_steps: model calls per episode (each may call tools)
+        if server_type == "responses_api_agents" and (name == "simple_agent" or "max_steps" in fields):
+            overlay.setdefault(instance, {}).setdefault(server_type, {})[name] = {"max_steps": max_steps}
+    if not overlay:
+        raise ValueError(
+            f"gym_agent_max_steps is set, but Gym environment {env_config.name} has no simple_agent "
+            "(or agent with max_steps) to apply it to; use gym_overrides for its agent's own limit."
+        )
+    return overlay
 
 
 def _judge_refs(config: Path) -> list[dict[str, str]]:
@@ -289,7 +379,8 @@ def _deep_merge(base: dict, extra: dict) -> dict:
 
 
 def _gym_config_path_arg(gym_dir: Path, config: Path) -> str:
-    """config as Gym expects it in config_paths: relative to the Gym checkout when inside it."""
+    """config as Gym expects it in config_paths: relative to the Gym checkout when inside it,
+    else absolute (a custom environment)."""
     try:
         return str(config.resolve().relative_to(gym_dir.resolve()))
     except ValueError:
@@ -342,12 +433,15 @@ def _gym_cli(nemo_rl_root: str) -> list[str]:
     return [_uv(), "run", "--locked", "--extra", "nemo_gym", "--directory", nemo_rl_root, "gym"]
 
 
-def _prepare_gym_data(nemo_rl_root: str, gym_dir: Path, env_config: Path, out_dir: Path) -> Path:
+def _prepare_gym_data(nemo_rl_root: str, roots: list[Path], env_root: Path, env_config: Path,
+                      out_dir: Path, env: dict[str, str]) -> Path:
     """Collate gym_env's own train/validation data into out_dir with Gym's ``gym dataset collate``.
 
-    The environment's datasets are fetched from HuggingFace first when the config
-    names a public source and the file is not in the Gym checkout yet. The result
-    is cached in out_dir (re-collated when the environment changes).
+    Dataset paths (jsonl_fpath) are looked up in roots (the environment's root, then the
+    Gym checkout), like Gym does. A missing file is fetched from HuggingFace first (into
+    env_root) when the config names a public source. The collate runs in env_root, with
+    env (which carries NEMO_GYM_EXTRA_ROOTS). The result is cached in out_dir
+    (re-collated when the environment changes).
     """
     marker = out_dir / ".gym_env"
     if (out_dir / "train.jsonl").is_file() and marker.is_file() and marker.read_text() == str(env_config):
@@ -360,9 +454,11 @@ def _prepare_gym_data(nemo_rl_root: str, gym_dir: Path, env_config: Path, out_di
             f"Gym config {env_config} declares no train dataset; pass data_path (Gym JSONL) instead."
         )
     for dataset in datasets:
-        local = gym_dir / dataset["jsonl_fpath"]
-        if local.is_file():
+        jsonl = Path(dataset["jsonl_fpath"])
+        candidates = [jsonl] if jsonl.is_absolute() else [root / jsonl for root in roots]
+        if any(c.is_file() for c in candidates):
             continue
+        local = jsonl if jsonl.is_absolute() else env_root / jsonl
         source = dataset.get("huggingface_identifier")
         if not source:
             raise ValueError(
@@ -377,7 +473,7 @@ def _prepare_gym_data(nemo_rl_root: str, gym_dir: Path, env_config: Path, out_di
     cmd = [*_gym_cli(nemo_rl_root), "dataset", "collate", "--config", str(env_config),
            "--output-dir", str(out_dir), "--mode", "train_preparation"]
     logger.info("Collating Gym data: %s", " ".join(cmd))
-    result = subprocess.run(cmd, cwd=gym_dir, env=_clean_env(), capture_output=True, text=True)
+    result = subprocess.run(cmd, cwd=env_root, env=env, capture_output=True, text=True)
     if result.returncode != 0 or not (out_dir / "train.jsonl").is_file():
         raise RuntimeError(
             f"`gym dataset collate` failed (exit code {result.returncode}):\n"
@@ -416,25 +512,52 @@ def _resolve_gym_data(data_path: str, val_data_path: Optional[str]) -> tuple[str
     return str(path.resolve()), val
 
 
-def _check_gym_rows(path: str) -> int:
-    """The number of rows in a Gym JSONL file, after checking the first row looks like Gym data."""
-    n_rows = 0
+def _check_gym_rows(path: str) -> tuple[int, int]:
+    """(rows, rows with no agent route) of a Gym JSONL file, after checking every row is Gym data."""
+    n_rows = n_unrouted = 0
     with open(path) as f:
-        for line in f:
+        for line_no, line in enumerate(f, 1):
             if not line.strip():
                 continue
-            if n_rows == 0:
-                row = json.loads(line)
-                if "responses_create_params" not in row:
-                    raise ValueError(
-                        f"{path} is not Gym data: its rows need 'responses_create_params' (the "
-                        "request sent to the agent). Prepare it with `gym dataset collate`, or "
-                        "omit data_path to use gym_env's own data."
-                    )
+            row = json.loads(line)
+            if "responses_create_params" not in row:
+                raise ValueError(
+                    f"{path} is not Gym data: row {line_no} has no 'responses_create_params' (the "
+                    "request sent to the agent: input messages and tools). Prepare it with "
+                    "`gym dataset collate`, or omit data_path to use gym_env's own data."
+                )
             n_rows += 1
+            n_unrouted += not any(row.get(k) for k in GYM_ROUTING_KEYS)
     if n_rows == 0:
         raise ValueError(f"{path} is empty")
-    return n_rows
+    return n_rows, n_unrouted
+
+
+def _route_rows(path: str, env_config: Path, out_dir: Path) -> str:
+    """A copy of path in out_dir whose unrouted rows name the environment's agent (task_source).
+
+    Gym sends each row to the agent named by its agent_ref / task_source / environment_name.
+    Rows without one are routed to the environment's agent when it has exactly one.
+    """
+    agents = _env_agents(env_config)
+    if len(agents) != 1:
+        raise ValueError(
+            f"Rows of {path} name no agent (task_source / agent_ref) and Gym environment "
+            f"{env_config.name} defines {len(agents)} agents {agents}; add \"task_source\": "
+            "\"<agent>\" to each row."
+        )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    routed = out_dir / f"{Path(path).stem}.routed.jsonl"
+    with open(path) as src, open(routed, "w") as dst:
+        for line in src:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if not any(row.get(k) for k in GYM_ROUTING_KEYS):
+                row["task_source"] = agents[0]
+            dst.write(json.dumps(row) + "\n")
+    logger.info("Routed rows of %s to Gym agent %s -> %s", path, agents[0], routed)
+    return str(routed)
 
 
 # ---------------------------------------------------------------------------
@@ -575,6 +698,10 @@ def _build_nemo_rl_config(params: Dict[str, Any], *, base_config: str, gym_confi
             ],
             "automodel_cfg": {
                 "lora_cfg": lora_cfg,
+                # Off by default (as the base config); with long multi-turn trajectories
+                # packed into max_total_sequence_length-token micro batches the stored
+                # activations dominate the policy update's peak memory.
+                "activation_checkpointing": bool(params.get("activation_checkpointing", False)),
                 # Full fine-tuning: also write a consolidated HF model at the end
                 # (step checkpoints stay FSDP-sharded). LoRA adapters are always PEFT.
                 "checkpoint": {"save_consolidated": "false" if lora_r else "final"},
@@ -766,11 +893,18 @@ class NeMoRLGymGRPOBackend(Backend):
     points at a ready NeMo RL python instead of ``uv run``.
 
     Parameters read (pass to lora_grpo / grpo with backend="nemo-rl"):
-        gym_env (required): Gym environment name (e.g. "workplace_assistant") or
-            path to a Gym config YAML. Rollouts and rewards come from it.
+        gym_env (required): the Gym environment. Rollouts and rewards come from it. A
+            built-in environment name (e.g. "workplace_assistant"), or the path of an
+            environment directory <root>/resources_servers/<name>/ (app.py with the tools
+            and verifier, requirements.txt, configs/<name>.yaml, optional data/), or of
+            one of its config YAMLs.
+        gym_agent_max_steps: Max model calls per episode of the environment's simple_agent
+            (its tool-calling loop; default: the environment's own setting).
         data_path / val_data_path: Gym JSONL (file, or a dir with train.jsonl and
             validation.jsonl). Default: the environment's own data, downloaded and
-            collated with ``gym dataset collate`` into ckpt_output_dir/gym_data.
+            collated with ``gym dataset collate`` into ckpt_output_dir/gym_data. Rows
+            naming no agent (agent_ref / task_source / environment_name) are routed to
+            the environment's agent when it has exactly one.
         tool_parser: vLLM tool-call parser (default: picked from the model family,
             e.g. "hermes" for Qwen3; "hermes" with a warning for unknown models).
         enable_thinking: Sent as chat_template_kwargs.enable_thinking (default: True).
@@ -785,6 +919,8 @@ class NeMoRLGymGRPOBackend(Backend):
         gym_overrides: Dict deep-merged into the Gym config (NeMo RL's env.nemo_gym), to
             set Gym fields not exposed here, e.g. {"math_with_judge": {"resources_servers":
             {"math_with_judge": {"should_use_judge": True}}}}.
+        activation_checkpointing: Recompute activations in the policy update's backward
+            pass (default: False); lowers peak GPU memory a lot with long sequences.
         GRPO and LoRA hyperparameters, max_steps, n_gpus, nnodes, tensor_parallel_size,
         gpu_memory_utilization, micro_batch_size, saves_per_epoch, mlflow_*.
 
@@ -807,13 +943,22 @@ class NeMoRLGymGRPOBackend(Backend):
                 logger.warning("%s is not supported by the nemo-rl backend and is ignored", ignored)
 
         nemo_rl_root = _nemo_rl_root()
-        gym_dir = Path(nemo_rl_root) / NEMO_RL_GYM_DIR
-        env_config = _resolve_gym_env(gym_dir, params.get("gym_env"))
+        gym_dir = (Path(nemo_rl_root) / NEMO_RL_GYM_DIR).resolve()
+        env_config, env_root = _resolve_gym_env(gym_dir, params.get("gym_env"))
+        # A custom environment's root goes before the Gym checkout (built-in agents live there)
+        custom_root = env_root if env_root != gym_dir else None
+        roots = [custom_root, gym_dir] if custom_root else [gym_dir]
+        _check_env_servers(roots, env_config)
         gym_overrides = params.get("gym_overrides")
         if gym_overrides is not None and not isinstance(gym_overrides, dict):
             raise ValueError(f"gym_overrides must be a dict, not {type(gym_overrides).__name__}")
         # Before any data download, so a missing judge fails fast
-        judge_overlay = _judge_overlay(params, env_config)
+        gym_extra = _deep_merge(_judge_overlay(params, env_config),
+                                _agent_max_steps_overlay(env_config, params.get("gym_agent_max_steps")))
+        env = _clean_env()
+        if custom_root:
+            inherited = env.get(GYM_EXTRA_ROOTS_ENV)
+            env[GYM_EXTRA_ROOTS_ENV] = os.pathsep.join([str(custom_root), *([inherited] if inherited else [])])
         base_config = os.path.join(nemo_rl_root, NEMO_RL_BASE_CONFIG)
         if not os.path.isfile(base_config):
             raise FileNotFoundError(f"NeMo RL base config {base_config} not found")
@@ -824,12 +969,14 @@ class NeMoRLGymGRPOBackend(Backend):
 
         data_path = params.get("data_path")
         if data_path is None:
-            data_path = str(_prepare_gym_data(nemo_rl_root, gym_dir, env_config,
-                                              Path(ckpt_output_dir) / "gym_data"))
+            data_path = str(_prepare_gym_data(nemo_rl_root, roots, env_root, env_config,
+                                              Path(ckpt_output_dir) / "gym_data", env))
         train_path, val_path = _resolve_gym_data(data_path, params.get("val_data_path"))
-        n_train_rows = _check_gym_rows(train_path)
-        if val_path is not None:
-            _check_gym_rows(val_path)
+        n_train_rows, n_unrouted = _check_gym_rows(train_path)
+        if n_unrouted:
+            train_path = _route_rows(train_path, env_config, Path(ckpt_output_dir) / "gym_data")
+        if val_path is not None and _check_gym_rows(val_path)[1]:
+            val_path = _route_rows(val_path, env_config, Path(ckpt_output_dir) / "gym_data")
 
         prompt_batch_size = params.get("prompt_batch_size", 100)
         if prompt_batch_size > n_train_rows:
@@ -849,7 +996,7 @@ class NeMoRLGymGRPOBackend(Backend):
         config = _build_nemo_rl_config(
             params, base_config=base_config, gym_config=_gym_config_path_arg(gym_dir, env_config),
             train_path=train_path, val_path=val_path, n_train_rows=n_train_rows,
-            nemo_gym_extra=judge_overlay,
+            nemo_gym_extra=gym_extra,
         )
         config_path = os.path.join(ckpt_output_dir, "nemo_rl_config.yaml")
         with open(config_path, "w") as f:
@@ -872,11 +1019,12 @@ class NeMoRLGymGRPOBackend(Backend):
             params.get("lora_r", 16), max_steps, vllm_cfg["http_server_serving_chat_kwargs"]["tool_parser"],
             vllm_cfg["http_server_serving_chat_kwargs"].get("reasoning_parser"), enable_thinking, config_path,
         )
-        if judge_overlay:
+        if params.get("judge_base_url"):
             logger.info("Judge model: %s at %s (for %s)", params["judge_model_name"], params["judge_base_url"],
                         ", ".join(sorted({r["target"] for r in _judge_refs(env_config)})))
 
-        env = _clean_env()
+        if custom_root:
+            logger.info("Custom Gym environment root (%s): %s", GYM_EXTRA_ROOTS_ENV, custom_root)
         if params.get("mlflow_tracking_uri"):
             env["MLFLOW_TRACKING_URI"] = params["mlflow_tracking_uri"]
         if params.get("judge_api_key"):

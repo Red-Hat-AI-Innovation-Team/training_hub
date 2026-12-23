@@ -104,6 +104,24 @@ Features:
 
 **Learn more:** [verl Backend Documentation](/api/backends/verl)
 
+### NeMo RL (GRPO on NeMo Gym)
+
+**Class:** [`NeMoRLGymGRPOBackend`](/api/backends/nemo-rl)
+
+**Algorithm Support:** LoRA + GRPO, GRPO
+
+**Package:** none in training_hub's Python; runs from a NeMo RL v0.8.0 source checkout (`NEMO_RL_ROOT`, set up with `examples/scripts/setup_nemo_rl.sh`)
+
+**Use Case:** GRPO on NeMo Gym 0.7.0 environments (multi-turn tool use, verifiers, judge-scored tasks)
+
+Features:
+- Environments, agent loop and rewards come from NeMo Gym, used unmodified
+- Automodel / FSDP2 training with colocated vLLM generation
+- LoRA or full fine-tuning, multi-GPU and multi-node
+- Judge-model endpoints for environments scored by an LLM
+
+**Learn more:** [NeMo RL Backend Documentation](/api/backends/nemo-rl)
+
 ## Backend Architecture
 
 ```mermaid

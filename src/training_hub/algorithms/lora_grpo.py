@@ -1640,6 +1640,8 @@ class LoRAGRPOAlgorithm(Algorithm):
         judge_model_name: Optional[str] = None,
         judge_api_key: Optional[str] = None,
         gym_overrides: Optional[dict] = None,
+        gym_agent_max_steps: Optional[int] = None,
+        activation_checkpointing: Optional[bool] = None,
         **kwargs,
     ) -> Any:
         """Execute LoRA + GRPO training.
@@ -1711,9 +1713,10 @@ class LoRAGRPOAlgorithm(Algorithm):
                 mlflow_run_name: MLflow run name.
 
             NeMo Gym (nemo-rl backend only):
-                gym_env: Gym environment name (e.g. 'workplace_assistant') or
-                    Gym config YAML path. Required for nemo-rl; data_path defaults
-                    to the environment's own data.
+                gym_env: Gym environment: a built-in name (e.g. 'workplace_assistant'),
+                    or the path of a custom environment dir (resources_servers/<name>/
+                    with app.py, requirements.txt, configs/<name>.yaml) or a config YAML.
+                    Required for nemo-rl; data_path defaults to the environment's own data.
                 val_data_path: Gym validation JSONL (default: from gym_env / data_path dir).
                 tool_parser: vLLM tool-call parser (default: from the model family).
                 enable_thinking: chat_template_kwargs.enable_thinking (default: True).
@@ -1728,6 +1731,11 @@ class LoRAGRPOAlgorithm(Algorithm):
                 judge_api_key: API key for judge_base_url (default: none).
                 gym_overrides: Dict deep-merged into the Gym config (e.g. to set
                     should_use_judge), for Gym fields not exposed as parameters.
+                gym_agent_max_steps: Max model calls (tool-calling turns) per episode
+                    of the environment's simple_agent (nemo-rl only).
+                activation_checkpointing: Recompute activations in the backward pass of
+                    the policy update, trading compute for a much lower peak GPU memory
+                    with long sequences (nemo-rl only, default: False).
 
         Returns:
             Dict with training results including reward_history, timing, and checkpoint path.
@@ -1785,6 +1793,8 @@ class LoRAGRPOAlgorithm(Algorithm):
             "judge_model_name": judge_model_name,
             "judge_api_key": judge_api_key,
             "gym_overrides": gym_overrides,
+            "gym_agent_max_steps": gym_agent_max_steps,
+            "activation_checkpointing": activation_checkpointing,
         }
 
         for key, value in optional_params.items():
@@ -1859,6 +1869,8 @@ class LoRAGRPOAlgorithm(Algorithm):
             "judge_model_name": str,
             "judge_api_key": str,
             "gym_overrides": dict,
+            "gym_agent_max_steps": int,
+            "activation_checkpointing": bool,
         }
 
 
@@ -1934,6 +1946,8 @@ def lora_grpo(
     judge_model_name: Optional[str] = None,
     judge_api_key: Optional[str] = None,
     gym_overrides: Optional[dict] = None,
+    gym_agent_max_steps: Optional[int] = None,
+    activation_checkpointing: Optional[bool] = None,
     **kwargs,
 ) -> Any:
     """Run LoRA + GRPO training for reinforcement learning from verifiable rewards.
@@ -1999,9 +2013,10 @@ def lora_grpo(
         mlflow_run_name: MLflow run name.
 
         NeMo Gym (nemo-rl backend only):
-            gym_env: Gym environment name (e.g. 'workplace_assistant') or
-                Gym config YAML path. Required for nemo-rl; data_path defaults
-                to the environment's own data.
+            gym_env: Gym environment: a built-in name (e.g. 'workplace_assistant'),
+                or the path of a custom environment dir (resources_servers/<name>/
+                with app.py, requirements.txt, configs/<name>.yaml) or a config YAML.
+                Required for nemo-rl; data_path defaults to the environment's own data.
             val_data_path: Gym validation JSONL (default: from gym_env / data_path dir).
             tool_parser: vLLM tool-call parser (default: from the model family).
             enable_thinking: chat_template_kwargs.enable_thinking (default: True).
@@ -2016,6 +2031,11 @@ def lora_grpo(
             judge_api_key: API key for judge_base_url (default: none).
             gym_overrides: Dict deep-merged into the Gym config (e.g. to set
                 should_use_judge), for Gym fields not exposed as parameters.
+            gym_agent_max_steps: Max model calls (tool-calling turns) per episode
+                of the environment's simple_agent (nemo-rl only).
+            activation_checkpointing: Recompute activations in the backward pass of
+                the policy update, trading compute for a much lower peak GPU memory
+                with long sequences (nemo-rl only, default: False).
 
     Returns:
         Dict with keys: status, checkpoint_path, reward_history,
@@ -2125,6 +2145,8 @@ def lora_grpo(
         judge_model_name=judge_model_name,
         judge_api_key=judge_api_key,
         gym_overrides=gym_overrides,
+        gym_agent_max_steps=gym_agent_max_steps,
+        activation_checkpointing=activation_checkpointing,
         **kwargs,
     )
 
@@ -2180,6 +2202,8 @@ def grpo(
     judge_model_name: Optional[str] = None,
     judge_api_key: Optional[str] = None,
     gym_overrides: Optional[dict] = None,
+    gym_agent_max_steps: Optional[int] = None,
+    activation_checkpointing: Optional[bool] = None,
     **kwargs,
 ) -> Any:
     """Run full-parameter GRPO training (no LoRA) via the verl or nemo-rl backend.
@@ -2227,9 +2251,10 @@ def grpo(
         mlflow_run_name: MLflow run name.
 
         NeMo Gym (nemo-rl backend only):
-            gym_env: Gym environment name (e.g. 'workplace_assistant') or
-                Gym config YAML path. Required for nemo-rl; data_path defaults
-                to the environment's own data.
+            gym_env: Gym environment: a built-in name (e.g. 'workplace_assistant'),
+                or the path of a custom environment dir (resources_servers/<name>/
+                with app.py, requirements.txt, configs/<name>.yaml) or a config YAML.
+                Required for nemo-rl; data_path defaults to the environment's own data.
             val_data_path: Gym validation JSONL (default: from gym_env / data_path dir).
             tool_parser: vLLM tool-call parser (default: from the model family).
             enable_thinking: chat_template_kwargs.enable_thinking (default: True).
@@ -2244,6 +2269,11 @@ def grpo(
             judge_api_key: API key for judge_base_url (default: none).
             gym_overrides: Dict deep-merged into the Gym config (e.g. to set
                 should_use_judge), for Gym fields not exposed as parameters.
+            gym_agent_max_steps: Max model calls (tool-calling turns) per episode
+                of the environment's simple_agent (nemo-rl only).
+            activation_checkpointing: Recompute activations in the backward pass of
+                the policy update, trading compute for a much lower peak GPU memory
+                with long sequences (nemo-rl only, default: False).
 
     Returns:
         Dict with training results including reward_history and checkpoint_path.
@@ -2324,6 +2354,8 @@ def grpo(
         judge_model_name=judge_model_name,
         judge_api_key=judge_api_key,
         gym_overrides=gym_overrides,
+        gym_agent_max_steps=gym_agent_max_steps,
+        activation_checkpointing=activation_checkpointing,
         max_grad_norm=max_grad_norm,
         # Full fine-tuning: no LoRA
         lora_r=0,

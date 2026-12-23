@@ -50,6 +50,7 @@
     * [Unsloth](/api/backends/unsloth)
     * [ART (GRPO)](/api/backends/art-grpo)
     * [verl (GRPO)](/api/backends/verl)
+    * [NeMo RL (GRPO on NeMo Gym)](/api/backends/nemo-rl)
     * [GEPA (Prompt Optimization)](/api/backends/gepa)
     * [SentenceTransformers (Embedding)](/api/backends/embedding_sft)
     * [HuggingFace Transformers (Classifier)](/api/backends/classifier_sft)

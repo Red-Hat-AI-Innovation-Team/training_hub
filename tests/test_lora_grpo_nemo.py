@@ -136,7 +136,60 @@ def _make_nemo_rl_root(root: Path, gym_version=(0, 7, 0)) -> Path:
         config = gym / "resources_servers" / env / "configs" / f"{env}.yaml"
         config.parent.mkdir(parents=True)
         config.write_text(text)
+        _make_server_dir(gym / "resources_servers" / env)
+    _make_server_dir(gym / "responses_api_agents" / "simple_agent")
     return root
+
+
+def _make_server_dir(path: Path) -> Path:
+    """A server dir as Gym finds it: an entrypoint and a venv recipe."""
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "app.py").write_text("")
+    (path / "requirements.txt").write_text("")
+    return path
+
+
+# A user's own environment outside the Gym checkout: tools + verifier in app.py
+CUSTOM_YAML = """\
+my_tools:
+  resources_servers:
+    my_tools:
+      entrypoint: app.py
+      domain: agent
+my_tools_simple_agent:
+  responses_api_agents:
+    simple_agent:
+      entrypoint: app.py
+      max_steps: 6
+      resources_server:
+        type: resources_servers
+        name: my_tools
+      model_server:
+        type: responses_api_models
+        name: policy_model
+      datasets:
+        - name: train
+          type: train
+          jsonl_fpath: resources_servers/my_tools/data/train.jsonl
+"""
+
+
+def _make_custom_env(root: Path) -> Path:
+    server = _make_server_dir(root / "resources_servers" / "my_tools")
+    config = server / "configs" / "my_tools.yaml"
+    config.parent.mkdir()
+    config.write_text(CUSTOM_YAML)
+    return config
+
+
+def _write_raw_rows(path: Path, n_rows: int) -> Path:
+    """Gym rows as a user writes them: request + verifier fields, no agent route."""
+    row = {"responses_create_params": {"input": [{"role": "user", "content": "2+3?"}],
+                                       "tools": [{"type": "function", "name": "add"}]},
+           "expected": "5"}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(row) + "\n" for _ in range(n_rows)))
+    return path
 
 
 def _write_gym_jsonl(path: Path, n_rows: int) -> Path:
@@ -628,3 +681,147 @@ def test_lora_grpo_and_grpo_route_to_nemo_rl(setup):
         grpo("Qwen/Qwen3-1.7B", str(setup["out"]), backend="art", **common)
     with pytest.raises(ValueError, match="target_modules"):
         grpo("Qwen/Qwen3-1.7B", str(setup["out"]), backend="nemo-rl", target_modules=["q_proj"], **common)
+
+
+# --- custom environments (outside the Gym checkout) ---------------------------
+
+def test_custom_env_config_adds_its_root(setup, tmp_path):
+    config_file = _make_custom_env(tmp_path / "my_gym")
+    data = _write_raw_rows(tmp_path / "rows" / "train.jsonl", 16)
+    config = _run(setup, gym_env=str(config_file), data_path=str(data))
+
+    # Absolute config path for Gym, and the env's root for its server lookup
+    assert config["env"]["nemo_gym"]["config_paths"][1] == str(config_file.resolve())
+    env = setup["launches"][0]["env"]
+    assert env["NEMO_GYM_EXTRA_ROOTS"].split(":")[0] == str((tmp_path / "my_gym").resolve())
+
+
+def test_custom_env_by_directory(setup, tmp_path):
+    config_file = _make_custom_env(tmp_path / "my_gym")
+    data = _write_raw_rows(tmp_path / "rows" / "train.jsonl", 16)
+    config = _run(setup, gym_env=str(tmp_path / "my_gym/resources_servers/my_tools"), data_path=str(data))
+    assert config["env"]["nemo_gym"]["config_paths"][1] == str(config_file.resolve())
+    assert setup["launches"][0]["env"]["NEMO_GYM_EXTRA_ROOTS"].split(":")[0] == str((tmp_path / "my_gym").resolve())
+
+
+def test_custom_env_dir_without_config_rejected(setup, tmp_path):
+    env_dir = _make_server_dir(tmp_path / "my_gym/resources_servers/no_config")
+    with pytest.raises(FileNotFoundError, match="no_config.yaml not found"):
+        NeMoRLGymGRPOBackend().execute_training(_params(setup, gym_env=str(env_dir)))
+
+
+def test_unknown_env_name_rejected(setup):
+    with pytest.raises(ValueError, match="Unknown Gym environment 'nope'"):
+        NeMoRLGymGRPOBackend().execute_training(_params(setup, gym_env="nope"))
+
+
+def test_inherited_extra_roots_kept(setup, tmp_path, monkeypatch):
+    monkeypatch.setenv("NEMO_GYM_EXTRA_ROOTS", "/other/root")
+    config_file = _make_custom_env(tmp_path / "my_gym")
+    _run(setup, gym_env=str(config_file),
+         data_path=str(_write_raw_rows(tmp_path / "rows" / "train.jsonl", 16)))
+    assert setup["launches"][0]["env"]["NEMO_GYM_EXTRA_ROOTS"] == f"{(tmp_path / 'my_gym').resolve()}:/other/root"
+
+
+def test_builtin_env_sets_no_extra_roots(setup, monkeypatch):
+    monkeypatch.delenv("NEMO_GYM_EXTRA_ROOTS", raising=False)
+    _run(setup)
+    assert "NEMO_GYM_EXTRA_ROOTS" not in setup["launches"][0]["env"]
+
+
+def test_unrouted_rows_routed_to_env_agent(setup, tmp_path):
+    config_file = _make_custom_env(tmp_path / "my_gym")
+    raw = _write_raw_rows(tmp_path / "rows" / "train.jsonl", 16)
+    config = _run(setup, gym_env=str(config_file), data_path=str(raw))
+
+    routed = Path(config["data"]["train"]["data_path"])
+    assert routed == setup["out"] / "gym_data" / "train.routed.jsonl"
+    rows = [json.loads(line) for line in routed.read_text().splitlines()]
+    assert len(rows) == 16
+    assert all(r["task_source"] == "my_tools_simple_agent" and r["expected"] == "5" for r in rows)
+    # The user's file is left alone
+    assert "task_source" not in raw.read_text()
+
+
+def test_routed_rows_used_as_is(setup):
+    config = _run(setup)
+    assert config["data"]["train"]["data_path"] == str(setup["data_dir"] / "train.jsonl")
+
+
+def test_unrouted_rows_need_a_single_agent(setup, tmp_path):
+    config_file = _make_custom_env(tmp_path / "my_gym")
+    config_file.write_text(CUSTOM_YAML + CUSTOM_YAML.replace("my_tools_simple_agent", "second_agent")
+                           .replace("my_tools:\n  resources_servers", "other:\n  resources_servers"))
+    raw = _write_raw_rows(tmp_path / "rows" / "train.jsonl", 16)
+    with pytest.raises(ValueError, match="defines 2 agents"):
+        NeMoRLGymGRPOBackend().execute_training(_params(setup, gym_env=str(config_file), data_path=str(raw)))
+
+
+def test_missing_server_dir_fails_before_launch(setup, tmp_path):
+    config_file = _make_custom_env(tmp_path / "my_gym")
+    (config_file.parents[1] / "requirements.txt").unlink()
+    with pytest.raises(FileNotFoundError, match="resources_servers/my_tools"):
+        NeMoRLGymGRPOBackend().execute_training(_params(
+            setup, gym_env=str(config_file),
+            data_path=str(_write_raw_rows(tmp_path / "rows" / "train.jsonl", 16))))
+    assert setup["launches"] == []
+
+
+def test_missing_entrypoint_fails_before_launch(setup, tmp_path):
+    config_file = _make_custom_env(tmp_path / "my_gym")
+    (config_file.parents[1] / "app.py").unlink()
+    with pytest.raises(FileNotFoundError, match="app.py does not exist"):
+        NeMoRLGymGRPOBackend().execute_training(_params(
+            setup, gym_env=str(config_file),
+            data_path=str(_write_raw_rows(tmp_path / "rows" / "train.jsonl", 16))))
+
+
+def test_custom_env_data_collated_in_its_root(setup, tmp_path, monkeypatch):
+    collates = []
+
+    def fake_run(cmd, **kwargs):
+        collates.append({"cmd": cmd, **kwargs})
+        out = Path(cmd[cmd.index("--output-dir") + 1])
+        _write_gym_jsonl(out / "train.jsonl", 32)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(lora_grpo_nemo.subprocess, "run", fake_run)
+    root = tmp_path / "my_gym"
+    config_file = _make_custom_env(root)
+    _write_raw_rows(root / "resources_servers/my_tools/data/train.jsonl", 32)
+    params = _params(setup, gym_env=str(config_file))
+    del params["data_path"]
+    NeMoRLGymGRPOBackend().execute_training(params)
+
+    assert collates[0]["cwd"] == root.resolve()
+    assert collates[0]["env"]["NEMO_GYM_EXTRA_ROOTS"].split(":")[0] == str(root.resolve())
+
+
+def test_agent_max_steps_overrides_simple_agent(setup, tmp_path):
+    config_file = _make_custom_env(tmp_path / "my_gym")
+    config = _run(setup, gym_env=str(config_file), gym_agent_max_steps=12,
+                  data_path=str(_write_raw_rows(tmp_path / "rows" / "train.jsonl", 16)))
+    agent = config["env"]["nemo_gym"]["my_tools_simple_agent"]["responses_api_agents"]["simple_agent"]
+    assert agent == {"max_steps": 12}
+
+
+def test_agent_max_steps_needs_an_agent(setup):
+    with pytest.raises(ValueError, match="no simple_agent"):
+        NeMoRLGymGRPOBackend().execute_training(_params(setup, gym_env="math_with_judge",
+                                                        gym_agent_max_steps=4))
+
+
+def test_custom_env_relative_to_cwd(setup, tmp_path, monkeypatch):
+    config_file = _make_custom_env(tmp_path / "my_gym")
+    monkeypatch.chdir(tmp_path)
+    config = _run(setup, gym_env="my_gym/resources_servers/my_tools",
+                  data_path=str(_write_raw_rows(tmp_path / "rows" / "train.jsonl", 16)))
+    assert config["env"]["nemo_gym"]["config_paths"][1] == str(config_file.resolve())
+
+
+def test_builtin_name_wins_over_same_named_cwd_dir(setup, tmp_path, monkeypatch):
+    # e.g. running from a folder that holds a workplace_assistant/ output or data dir
+    (tmp_path / "cwd" / "workplace_assistant").mkdir(parents=True)
+    monkeypatch.chdir(tmp_path / "cwd")
+    config = _run(setup, gym_env="workplace_assistant")
+    assert config["env"]["nemo_gym"]["config_paths"][1] == WORKPLACE
