@@ -189,7 +189,7 @@ class TestBackgroundUpload:
         assert remote.cat("checkpoint-10/model.safetensors") == b"checkpoint-10:model.safetensors"
         assert remote.exists("checkpoint-10/.upload_complete")
         assert ckpt.is_dir()  # original stays for local resume
-        assert not (tmp_path / cm.STAGING_DIR / "checkpoint-10").exists()  # staging cleaned
+        assert not list((tmp_path / cm.STAGING_DIR).iterdir())
 
     def test_nested_layout_preserved(self, remote, tmp_path):
         ckpt = _make_checkpoint(
@@ -241,6 +241,36 @@ class TestBackgroundUpload:
         assert order == ["checkpoint-1", "checkpoint-30", "checkpoint-20", "checkpoint-10"]
         assert all(remote.exists(f"{name}/.upload_complete") for name in order)
 
+    def test_repeated_step_keeps_inflight_copy_and_newest_retry(self, remote, tmp_path, monkeypatch):
+        entered, gate = threading.Event(), threading.Event()
+        uploaded = []
+        real = cm._upload_dir
+
+        def slow(fs, local_dir, prefix):
+            entered.set()
+            assert gate.wait(10)
+            real(fs, local_dir, prefix)
+            uploaded.append(fs.cat(f"{prefix}/model.safetensors"))
+
+        monkeypatch.setattr(cm, "_upload_dir", slow)
+        ckpt = _make_checkpoint(tmp_path, "checkpoint-10")
+        cm.enqueue_checkpoint_upload(ckpt)
+        try:
+            assert entered.wait(10)
+            for payload in (b"superseded", b"newest"):
+                shutil.rmtree(ckpt)
+                _make_checkpoint(tmp_path, ckpt.name)
+                (ckpt / "model.safetensors").write_bytes(payload)
+                cm.enqueue_checkpoint_upload(ckpt)
+        finally:
+            gate.set()
+            cm.shutdown_upload_worker(timeout=30)
+        cm.raise_pending_upload_error()
+        assert uploaded == [b"checkpoint-10:model.safetensors", b"newest"]
+        assert remote.cat("checkpoint-10/model.safetensors") == b"newest"
+        assert remote.exists("checkpoint-10/.upload_complete")
+        assert not list((tmp_path / cm.STAGING_DIR).iterdir())
+
     def test_upload_failure_is_surfaced_not_swallowed(self, remote, tmp_path, monkeypatch):
         def boom(fs, local_dir, prefix):
             raise OSError("bucket exploded")
@@ -254,6 +284,7 @@ class TestBackgroundUpload:
             cm.raise_pending_upload_error()
         assert isinstance(exc.value.__cause__, OSError)
         assert not cm.has_pending_upload_error()
+        assert not list((tmp_path / cm.STAGING_DIR).iterdir())
 
     def test_no_marker_when_a_file_fails(self, remote, tmp_path, monkeypatch):
         monkeypatch.setattr(cm, "UPLOAD_ATTEMPTS", 1)
@@ -270,6 +301,117 @@ class TestBackgroundUpload:
         with pytest.raises(OSError):
             cm._upload_dir(Flaky(), _make_checkpoint(tmp_path, "checkpoint-10"), "checkpoint-10")
         assert remote.exists("checkpoint-10/model.safetensors")
+        assert not remote.exists("checkpoint-10/.upload_complete")
+
+    def test_unreadable_local_shards_leave_remote_intact(self, remote, tmp_path, monkeypatch):
+        ckpt = _make_checkpoint(tmp_path, "checkpoint-10")
+        shards = ckpt / "shards"
+        shards.mkdir()
+        (shards / "weights.pt").write_bytes(b"original weights")
+        cm.upload_checkpoint_now(ckpt)
+        before = {key: remote.cat(key) for key in remote.find(ckpt.name)}
+        (ckpt / "trainer_state.json").write_bytes(b"new state")
+        # Path.iterdir uses listdir on Python 3.11/3.12 and scandir on 3.13.
+        def fail_shards(original):
+            def list_directory(path):
+                if not isinstance(path, int) and Path(path) == shards:
+                    raise PermissionError("unreadable local shards")
+                return original(path)
+
+            return list_directory
+
+        monkeypatch.setattr(os, "scandir", fail_shards(os.scandir))
+        monkeypatch.setattr(os, "listdir", fail_shards(os.listdir))
+        with pytest.raises(PermissionError, match="unreadable local shards"):
+            cm.upload_checkpoint_now(ckpt)
+        assert {key: remote.cat(key) for key in remote.find(ckpt.name)} == before
+
+    def test_failed_overwrite_restores_previous_step(self, remote, tmp_path, monkeypatch):
+        cm.upload_checkpoint_now(_make_checkpoint(tmp_path, "checkpoint-5"))
+        ckpt = _make_checkpoint(tmp_path, "checkpoint-10")
+        cm.upload_checkpoint_now(ckpt)
+        (ckpt / "model.safetensors").write_bytes(b"new weights")
+        (ckpt / "trainer_state.json").write_bytes(b"new state")
+        # Even a local copy of the marker must not be uploaded as a payload.
+        (ckpt / cm.COMPLETE_MARKER).write_bytes(b"stale")
+        put_file = remote.put_file
+
+        def fail_state(local, key):
+            if key.endswith("trainer_state.json"):
+                raise OSError("state upload failed")
+            put_file(local, key)
+
+        monkeypatch.setattr(cm, "UPLOAD_ATTEMPTS", 1)
+        monkeypatch.setattr(remote, "put_file", fail_state)
+        with pytest.raises(OSError, match="state upload failed"):
+            cm._upload_dir(remote, ckpt, ckpt.name)
+        assert remote.cat("checkpoint-10/model.safetensors") == b"new weights"
+        assert remote.cat("checkpoint-10/trainer_state.json") == b"checkpoint-10:trainer_state.json"
+        assert not remote.exists("checkpoint-10/.upload_complete")
+        dest = tmp_path / "dest"
+        assert cm.restore_latest_checkpoint(REMOTE, dest) == str(dest / "checkpoint-5")
+
+    @pytest.mark.parametrize("source", ["missing", "empty", "marker_only"])
+    def test_no_payload_preserves_old_checkpoint(self, remote, tmp_path, source):
+        ckpt = _make_checkpoint(tmp_path, "checkpoint-10")
+        cm.upload_checkpoint_now(ckpt)
+        before = {key: remote.cat(key) for key in remote.find(ckpt.name)}
+        shutil.rmtree(ckpt)
+        if source != "missing":
+            ckpt.mkdir()
+        if source == "marker_only":
+            (ckpt / cm.COMPLETE_MARKER).write_bytes(b"stale")
+        with pytest.raises(ValueError, match="no checkpoint files"):
+            cm.upload_checkpoint_now(ckpt)
+        assert {key: remote.cat(key) for key in remote.find(ckpt.name)} == before
+
+    @pytest.mark.parametrize("operation", ["info", "rm_file"])
+    def test_marker_error_preserves_old_checkpoint(self, remote, tmp_path, monkeypatch, operation):
+        ckpt = _make_checkpoint(tmp_path, "checkpoint-10")
+        cm.upload_checkpoint_now(ckpt)
+        before = {key: remote.cat(key) for key in remote.find("checkpoint-10")}
+        (ckpt / "model.safetensors").write_bytes(b"new weights")
+        monkeypatch.setattr(remote, operation, _raise_oserror)
+        with pytest.raises(OSError, match="bucket exploded"):
+            cm._upload_dir(remote, ckpt, ckpt.name)
+        assert {key: remote.cat(key) for key in remote.find("checkpoint-10")} == before
+
+    @pytest.mark.parametrize("completed", [True, False])
+    def test_retry_removes_obsolete_files_only_in_this_step(self, remote, tmp_path, completed):
+        ckpt = _make_checkpoint(tmp_path, "checkpoint-1")
+        if completed:
+            cm.upload_checkpoint_now(ckpt)
+        remote.pipe("checkpoint-1/shards/old.pt", b"obsolete")
+        remote.pipe("checkpoint-10/shards/old.pt", b"keep")
+        (ckpt / "model.safetensors").write_bytes(b"new weights")
+        cm.upload_checkpoint_now(ckpt)
+        assert remote.exists("checkpoint-1/.upload_complete")
+        assert remote.cat("checkpoint-1/model.safetensors") == b"new weights"
+        assert not remote.exists("checkpoint-1/shards/old.pt")
+        assert remote.cat("checkpoint-10/shards/old.pt") == b"keep"
+
+    def test_cleanup_failure_does_not_publish_retry(self, remote, tmp_path, monkeypatch):
+        ckpt = _make_checkpoint(tmp_path, "checkpoint-10")
+        remote.pipe("checkpoint-10/old.pt", b"obsolete")
+        monkeypatch.setattr(remote, "rm_file", _raise_oserror)
+        with pytest.raises(OSError, match="bucket exploded"):
+            cm._upload_dir(remote, ckpt, ckpt.name)
+        assert not remote.exists("checkpoint-10/.upload_complete")
+
+    def test_unreadable_shard_directory_does_not_publish_retry(self, remote, tmp_path, monkeypatch):
+        ckpt = _make_checkpoint(tmp_path, "checkpoint-10")
+        cm.upload_checkpoint_now(ckpt)
+        remote.pipe("checkpoint-10/shards/old.pt", b"obsolete")
+        ls = remote.fs.ls
+
+        def fail_subdir(path, **kwargs):
+            if path.endswith("/shards"):
+                raise PermissionError("cannot list old shards")
+            return ls(path, **kwargs)
+
+        monkeypatch.setattr(remote.fs, "ls", fail_subdir)
+        with pytest.raises(PermissionError, match="cannot list old shards"):
+            cm._upload_dir(remote, ckpt, ckpt.name)
         assert not remote.exists("checkpoint-10/.upload_complete")
 
 
