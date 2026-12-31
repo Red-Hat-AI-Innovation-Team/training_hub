@@ -21,6 +21,7 @@ import os
 import queue
 import re
 import shutil
+import stat
 import threading
 import time
 import uuid
@@ -172,22 +173,57 @@ def _relative_prefix(checkpoint_dir: Path, base_dir: Path) -> str:
         return checkpoint_dir.name
 
 
+def _checkpoint_files(local_dir: Path) -> list[Path]:
+    # rglob can silently skip unreadable directories. An incomplete listing
+    # would make the remote cleanup delete shards that still belong here.
+    files = []
+    pending = [local_dir]
+    while pending:
+        directory = pending.pop()
+        try:
+            entries = list(directory.iterdir())
+        except FileNotFoundError:
+            if directory == local_dir:
+                raise ValueError(f"Cannot mirror {local_dir}: no checkpoint files") from None
+            raise
+        for path in entries:
+            mode = path.stat().st_mode
+            if stat.S_ISDIR(mode) and not path.is_symlink():
+                pending.append(path)
+            elif stat.S_ISREG(mode) and path != local_dir / COMPLETE_MARKER:
+                files.append(path)
+    if not files:
+        raise ValueError(f"Cannot mirror {local_dir}: no checkpoint files")
+    return files
+
+
 def _fingerprint(local_dir: Path) -> bytes:
     size = newest = 0
-    for path in local_dir.rglob("*"):
-        if path.is_file():
-            st = path.stat()
-            size += st.st_size
-            newest = max(newest, st.st_mtime_ns)
+    for path in _checkpoint_files(local_dir):
+        st = path.stat()
+        size += st.st_size
+        newest = max(newest, st.st_mtime_ns)
     return f"{size}:{newest}".encode()
 
 
 def _upload_dir(fs, local_dir: Path, remote_prefix: str) -> None:
-    files = [p for p in local_dir.rglob("*") if p.is_file()]
+    marker = f"{remote_prefix}/{COMPLETE_MARKER}"
+    files = _checkpoint_files(local_dir)
+
     targets = {
         p: str(PurePosixPath(remote_prefix) / p.relative_to(local_dir).as_posix())
         for p in files
     }
+    # Invalidate the previous upload before changing any payload. Some
+    # backends turn access errors into False in exists(), so check info()
+    # and only tolerate an absent marker. A failed removal must stop the upload.
+    try:
+        fs.info(marker)
+    except FileNotFoundError:
+        pass
+    else:
+        fs.rm_file(marker)
+
     for parent in {str(PurePosixPath(r).parent) for r in targets.values()}:
         try:
             fs.makedirs(parent, exist_ok=True)
@@ -204,27 +240,35 @@ def _upload_dir(fs, local_dir: Path, remote_prefix: str) -> None:
                     raise
                 time.sleep(attempt)
 
-    if files:
-        with ThreadPoolExecutor(max_workers=min(UPLOAD_WORKERS, len(files))) as pool:
-            # Drain every future before raising: pool.map re-raises the first
-            # failure as soon as it is consumed, while uploads later in the
-            # file order are still in flight. The marker (written after this
-            # returns) is what makes a checkpoint restorable, so callers only
-            # need determinism — all in-flight uploads settled — not a pristine
-            # remote dir. Failed files keep whatever bytes landed; the missing
-            # marker makes restore skip the whole checkpoint.
-            futures = [pool.submit(put, path) for path in files]
-            first_error = None
-            for future in futures:
-                try:
-                    future.result()
-                except Exception as exc:
-                    if first_error is None:
-                        first_error = exc
-            if first_error is not None:
-                raise first_error
-    # written last: restore only considers checkpoints that carry it
-    fs.pipe(f"{remote_prefix}/{COMPLETE_MARKER}", _fingerprint(local_dir))
+    with ThreadPoolExecutor(max_workers=min(UPLOAD_WORKERS, len(files))) as pool:
+        # Drain every future before raising so no uploads are still in flight.
+        # Without the marker, restore skips the entire failed checkpoint.
+        futures = [pool.submit(put, path) for path in files]
+        first_error = None
+        for future in futures:
+            try:
+                future.result()
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
+
+    # Restore downloads every file under this prefix, including old shards.
+    # List each directory explicitly: find() can silently omit unreadable ones.
+    current = set(targets.values())
+    pending = [remote_prefix]
+    while pending:
+        parent = pending.pop()
+        for entry in fs.ls(parent, detail=True):
+            key = entry["name"].rstrip("/")
+            if not key.startswith(parent + "/"):
+                continue
+            if entry["type"] == "directory":
+                pending.append(key)
+            elif key not in current:
+                fs.rm_file(key)
+    fs.pipe(marker, _fingerprint(local_dir))
 
 
 class _Uploader:
@@ -243,23 +287,32 @@ class _Uploader:
         # on_save checks, and reporting one of them hides the other
         self._errors: list[BaseException] = []
         self._lock = threading.Lock()
+        self._pending: dict[str, Path] = {}
         self.thread = threading.Thread(
             target=self._run, name="training-hub-checkpoint-upload", daemon=False
         )
         self.thread.start()
 
+    def enqueue(self, staged: Path, remote_prefix: str) -> None:
+        with self._lock:
+            self._pending[remote_prefix] = staged
+            self.queue.put((staged, remote_prefix))
+
     def _run(self) -> None:
         while True:
             try:
-                local_dir, remote_prefix, cleanup = self.queue.get(timeout=1.0)
+                local_dir, remote_prefix = self.queue.get(timeout=1.0)
             except queue.Empty:
                 if self.stop.is_set():
                     return
                 continue
             try:
-                _upload_dir(self.fs, Path(local_dir), remote_prefix)
-                if cleanup:
-                    shutil.rmtree(local_dir, ignore_errors=True)
+                # LIFO: never overwrite a newer retry with an older queued copy.
+                with self._lock:
+                    if self._pending.get(remote_prefix) != local_dir:
+                        continue
+                    del self._pending[remote_prefix]
+                _upload_dir(self.fs, local_dir, remote_prefix)
                 logger.info(
                     "Mirrored checkpoint %s to %s", remote_prefix, storage_uri()
                 )
@@ -272,6 +325,7 @@ class _Uploader:
                 with self._lock:
                     self._errors.append(error)
             finally:
+                shutil.rmtree(local_dir, ignore_errors=True)
                 self.queue.task_done()
 
     def peek_error(self) -> BaseException | None:
@@ -325,15 +379,19 @@ def enqueue_checkpoint_upload(
     src = Path(checkpoint_dir).resolve()
     base = Path(base_dir).resolve() if base_dir else src.parent
     rel = _relative_prefix(src, base)
-    staged = base / STAGING_DIR / rel
-    shutil.rmtree(staged, ignore_errors=True)
+    # A retry for this step must not replace an in-flight upload's source.
+    staged = base / STAGING_DIR / uuid.uuid4().hex
     staged.parent.mkdir(parents=True, exist_ok=True)
     try:
-        shutil.copytree(src, staged, copy_function=os.link)
-    except OSError:
+        try:
+            shutil.copytree(src, staged, copy_function=os.link)
+        except OSError:
+            shutil.rmtree(staged, ignore_errors=True)
+            shutil.copytree(src, staged)
+        uploader.enqueue(staged, rel)
+    except Exception:
         shutil.rmtree(staged, ignore_errors=True)
-        shutil.copytree(src, staged)
-    uploader.queue.put((str(staged), rel, True))
+        raise
 
 
 def has_pending_upload_error() -> bool:
